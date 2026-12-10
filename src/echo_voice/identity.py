@@ -3,7 +3,7 @@ src/echo_voice/identity.py
 Author: maymeridian
 Description: Speaker embeddings: a fixed-length fingerprint of who is speaking.
              - Model: WeSpeaker's ResNet34-LM (trained on VoxCeleb) in ONNX form on the CPU,
-               downloaded on first use and checked against a pinned hash.
+               downloaded on first use and checked against pinned hashes.
              - The features follow WeSpeaker's own inference: 80-bin Kaldi filterbanks on
                int16-scaled samples, then the per-utterance mean subtracted. That last step
                matters: without it (sherpa-onnx 2.0.1 skips it) the embedding shifts with
@@ -23,14 +23,19 @@ from .models import fetch
 # --- THE MODEL ---
 
 # The speaker-embedding model (WeSpeaker ResNet34-LM, trained on VoxCeleb), where it
-# is published (the release tag's spelling is the publisher's), and its SHA-256,
-# checked before it is used (models.fetch).
+# is published (the release tag's spelling is the publisher's), and the SHA-256s it is
+# checked against before it is used (models.fetch). The publisher replaced the file on
+# 2026-12-07 with one whose weights and graph are identical and whose metadata gains one
+# entry, feature_normalize_type, which Echo does not read; both files are accepted.
 MODEL_NAME = "wespeaker_en_voxceleb_resnet34_LM.onnx"
 MODEL_URL = (
     "https://github.com/k2-fsa/sherpa-onnx/releases/download/"
     f"speaker-recongition-models/{MODEL_NAME}"
 )
-MODEL_SHA256 = "e9848563da86f263117134dfd7ad63c92355b37de492b55e325400c9d9c39012"
+MODEL_SHA256S = (
+    "e9848563da86f263117134dfd7ad63c92355b37de492b55e325400c9d9c39012",  # until 2026-12-07
+    "ce2c5db3fb2c438f1d58de35577c951bc27ea0d41ef74968de4a480a1a59e39b",  # from 2026-12-07
+)
 
 # The session, loaded on first use.
 _lock = threading.Lock()
@@ -39,7 +44,7 @@ _session = None
 
 def model_path() -> Path:
     """Path to the model, downloading it the first time."""
-    return fetch(MODEL_NAME, MODEL_URL, MODEL_SHA256, "the speaker model, 26 MB")
+    return fetch(MODEL_NAME, MODEL_URL, MODEL_SHA256S, "the speaker model, 26 MB")
 
 
 def _get_session():

@@ -1,7 +1,7 @@
 '''
 src/echo_voice/models.py
 Author: maymeridian
-Description: Downloads model files once into the cache and checks each against a pinned SHA-256.
+Description: Downloads model files once into the cache and checks each against pinned SHA-256s.
              - The cache is ~/.cache/echo, or the folder ECHO_CACHE names; models go in its
                models folder.
 '''
@@ -24,10 +24,12 @@ def cache_dir() -> Path:
     return Path(os.environ.get("ECHO_CACHE") or Path.home() / ".cache" / "echo")
 
 
-def fetch(name: str, url: str, sha256: str, what: str) -> Path:
+def fetch(name: str, url: str, digests: tuple[str, ...], what: str) -> Path:
     """Path to a model file, downloading it the first time.
 
-    `what` says which model it is in the message shown while it downloads."""
+    `digests` are the SHA-256s the download may have: a publisher can replace a file with
+    one that differs only in its metadata. `what` says which model it is in the message
+    shown while it downloads."""
     # 1. Already here
     path = cache_dir() / "models" / name
     if path.is_file():
@@ -45,7 +47,7 @@ def fetch(name: str, url: str, sha256: str, what: str) -> Path:
             out.write(chunk)
 
     # 3. Check it, and move it into place
-    if digest.hexdigest() != sha256:
+    if digest.hexdigest() not in digests:
         partial.unlink()
         raise RuntimeError(f"The downloaded {name} doesn't match its expected hash.")
     try:

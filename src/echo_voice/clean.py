@@ -24,12 +24,12 @@ import numpy as np
 from .models import fetch
 
 # The vocal separation model (UVR-MDX-NET Voc_FT, run by sherpa-onnx), where it is
-# published, and its SHA-256, checked before it is used (models.fetch).
+# published, and the SHA-256s it is checked against before it is used (models.fetch).
 MODEL_NAME = "UVR-MDX-NET-Voc_FT.onnx"
 MODEL_URL = (
     f"https://github.com/k2-fsa/sherpa-onnx/releases/download/source-separation-models/{MODEL_NAME}"
 )
-MODEL_SHA256 = "e411182ce2c53541fefdcc99a8f46f2fe03978eb22038b9497c1d9d95a00fad4"
+MODEL_SHA256S = ("e411182ce2c53541fefdcc99a8f46f2fe03978eb22038b9497c1d9d95a00fad4",)
 MODEL_RATE = 44100  # Hz: the rate the model runs at
 
 # The separator, loaded on first use. One clip goes through it at a time.
@@ -44,7 +44,7 @@ def _get_separator():
         if _separator is None:
             import sherpa_onnx as so
 
-            path = fetch(MODEL_NAME, MODEL_URL, MODEL_SHA256, "the vocal separation model, 67 MB")
+            path = fetch(MODEL_NAME, MODEL_URL, MODEL_SHA256S, "the vocal separation model, 67 MB")
             threads = max(1, min(4, (os.cpu_count() or 2) // 2))  # half the cores, 1 to 4
             config = so.OfflineSourceSeparationConfig(
                 model=so.OfflineSourceSeparationModelConfig(
