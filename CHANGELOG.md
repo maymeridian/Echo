@@ -2,14 +2,33 @@
 
 This file lists the changes in each release of Echo, newest first.
 
-## Unreleased
+## 1.1.2 (2026-12-09)
 
-The code and documentation are reorganised, and the faults found while doing
-so are fixed. The reorganisation alone changed no behaviour: every saved take,
-trainer attempt and voice check was scored again from its audio with the
-previous and the new code, and every result and every API response was
-byte-identical, and all 86 tests passed before and after. Of the fixes, only
-the one for trainer attempts on regrouped words changes a saved result.
+A new installation of Echo starts again: 1.1.1 refused the speaker model that
+its publisher has distributed since 2026-12-07. This release also adds a
+Windows download that runs without installing anything, and fixes the faults
+found while the code and documentation were reorganised.
+
+The reorganisation alone changed no behaviour: every saved take, trainer
+attempt and voice check was scored again from its audio with the previous and
+the new code, every result and every API response was byte-identical, and all
+86 tests passed before and after. Of the fixes, only the one for trainer
+attempts on regrouped words changes a saved result.
+
+### Installation
+
+- On 2026-12-07 the publisher of the speaker model replaced its file with one
+  whose weights and graph are identical and whose metadata has one more entry,
+  which Echo does not read. Echo 1.1.1 accepted only the earlier file's
+  SHA-256, so on a computer without the model every start failed with "The
+  downloaded wespeaker_en_voxceleb_resnet34_LM.onnx doesn't match its expected
+  hash". Both files are now accepted, and scores are unchanged.
+- The release has a Windows download, `Echo-1.1.2-windows.zip`. It contains
+  Python 3.12, Echo with its libraries, Deno (the JavaScript runtime yt-dlp
+  needs for YouTube links) and the Microsoft C++ runtime. `Start Echo.bat`
+  starts Echo and opens it in the browser, and `Update yt-dlp.bat` updates the
+  video downloader. Voices and takes are kept in `%LOCALAPPDATA%\Echo\data`.
+  `packaging/windows/build.py` builds the download from a release's tag.
 
 ### Fixes
 
@@ -61,7 +80,9 @@ the one for trainer attempts on regrouped words changes a saved result.
   (`docs/method.md`) are rewritten in a formal register, with terms defined on
   first use, numbered tables and lists of references.
 - The README's "Install and run" heading restores the project page's link to
-  it.
+  it. The section now begins with the Windows download, and states that only
+  the speaker and vocal-separation models are checked against pinned hashes;
+  Whisper is downloaded from Hugging Face.
 
 ## 1.1.1 (2026-11-20)
 

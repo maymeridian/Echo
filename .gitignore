@@ -9,3 +9,6 @@ __pycache__/
 
 # Downloaded models and calibration datasets.
 cache/
+
+# The Windows download and what packaging/windows/build.py fetches to make it.
+/build/

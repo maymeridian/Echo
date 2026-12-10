@@ -1,0 +1,75 @@
+Echo {version} for Windows
+==========================
+
+Echo is a local web application for practising voice impressions. It scores a
+recording of you saying a line against a recording of the person you are
+imitating, from 0 to 100, and names the part of the voice to work on next.
+
+This folder contains everything Echo needs on 64-bit Windows 10 or 11: a copy
+of Python 3.12, the libraries Echo uses, and Deno, a JavaScript runtime that
+the video downloader (yt-dlp) needs for YouTube links. Nothing has to be
+installed.
+
+
+Running Echo
+------------
+
+1. Extract the whole zip file to a folder, for example Documents\Echo. Echo
+   cannot run from inside the zip file.
+2. Open "Start Echo.bat". If Windows warns that the file comes from the
+   internet, choose "More info" and then "Run anyway", or choose "Run".
+3. A window opens and Echo starts in it. The browser opens Echo at
+   http://127.0.0.1:8000 when it is ready, within a few seconds.
+4. Keep the window open while you practise. Closing it stops Echo.
+
+Echo downloads its three models (about 230 MB in all) the first time it needs
+each of them, so the first recording you add and the first take you score take
+longer than later ones.
+
+README.md in this folder describes the scoring and its accuracy; the user
+guide is at https://github.com/maymeridian/Echo/blob/main/docs/guide.md.
+
+
+If video links stop working
+---------------------------
+
+YouTube changes often, and an outdated yt-dlp stops working. Close Echo, open
+"Update yt-dlp.bat", and start Echo again.
+
+
+Requirements
+------------
+
+- 64-bit Windows 10 or 11.
+- A browser with microphone access: Chrome, Edge or Firefox.
+- An internet connection for the first start and for video links.
+
+
+Files
+-----
+
+- Voices, takes and results are kept in %LOCALAPPDATA%\Echo\data. A newer
+  version of Echo, extracted to another folder, uses the same data. To open
+  the folder, type %LOCALAPPDATA%\Echo into the address bar of File Explorer.
+- The speaker and vocal-separation models are kept in %USERPROFILE%\.cache\echo,
+  and the speech recogniser (Whisper) in
+  %USERPROFILE%\.cache\huggingface\hub\models--Systran--faster-whisper-base.en.
+- To remove Echo, delete this folder and those three folders.
+
+
+Privacy
+-------
+
+Echo runs on this computer. It accepts connections from this computer only,
+and no recording leaves it. The internet is used only to download the models,
+the videos you link and, when you ask for it, a newer yt-dlp.
+
+
+Licences
+--------
+
+Echo is released under the MIT licence (LICENSE). THIRD-PARTY-NOTICES.txt
+lists the other software in this folder and the licence of each.
+
+Source code and method: https://github.com/maymeridian/Echo
+Project page: https://maymeridian.dev/projects/echo/

@@ -6,7 +6,7 @@ Description: Practise a voice impression and measure how close you get.
                analyze it into a Voice, and compare a take with its target.
 '''
 
-__version__ = "1.1.1"
+__version__ = "1.1.2"
 
 from .analysis import AnalysisError, Voice, analyze, decode, load
 from .scoring import compare

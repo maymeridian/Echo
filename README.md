@@ -33,9 +33,29 @@ over it, the headline score (44) and the six part scores.*
 
 ## Install and run
 
-Echo requires Python 3.10 or later and a browser with microphone access
-(Chrome, Edge or Firefox). YouTube links also require Node, Deno, Bun or
-QuickJS, which yt-dlp uses.
+Echo runs in a browser with microphone access (Chrome, Edge or Firefox).
+
+### Windows download
+
+On 64-bit Windows 10 or 11, the download attached to each
+[release](https://github.com/maymeridian/Echo/releases/latest), from 1.1.2
+on, needs no installation:
+
+1. Download `Echo-<version>-windows.zip` and extract the whole file to a
+   folder.
+2. Open `Start Echo.bat`. Echo starts in that window and opens in the browser
+   when it is ready; closing the window stops it.
+
+The download contains Python 3.12, Echo with its libraries, Deno (the
+JavaScript runtime yt-dlp needs for YouTube links) and the Microsoft C++
+runtime. It keeps voices and takes in `%LOCALAPPDATA%\Echo\data`, where a
+later download finds them. `Update yt-dlp.bat` updates the video downloader,
+and `Read me.txt` gives the details.
+
+### From source
+
+Installing from source requires Python 3.10 or later. YouTube links also
+require Node, Deno, Bun or QuickJS, which yt-dlp uses.
 
 ```bash
 git clone https://github.com/maymeridian/Echo
@@ -45,8 +65,13 @@ python -m venv .venv
 .venv/bin/echo-voice serve                       # Windows: .\.venv\Scripts\echo-voice serve
 ```
 
-Open http://127.0.0.1:8000. On first use Echo downloads three models (about
-230 MB in total), each checked against a pinned hash.
+Then open http://127.0.0.1:8000.
+
+### First start and network access
+
+On first use Echo downloads three models, about 230 MB in total. The speaker
+and vocal-separation models are checked against pinned SHA-256 hashes; Whisper
+is downloaded from Hugging Face.
 
 The server accepts connections from the local computer only and refuses
 state-changing requests from other websites. `echo-voice serve --host 0.0.0.0`
@@ -60,7 +85,7 @@ Echo is developed and tested on Windows 11.
 | Target voice | A YouTube link, or an audio or video file |
 | Takes | Recordings made in the page from the microphone, up to 30 s each |
 | Result of a take | A headline score and six part scores (0–100), a score for each word, and up to three hints |
-| Storage | `data/`: audio as WAV files, results as JSON files |
+| Storage | `data/` (Windows download: `%LOCALAPPDATA%\Echo\data`): audio as WAV files, results as JSON files |
 
 `echo-voice score target.wav take.wav --json` prints the full result of one
 take as JSON.
@@ -154,7 +179,11 @@ ruff check . && ruff format --check .
 ```
 
 The source is in `src/echo_voice/` (the scorer, the server and the page), the
-calibration and validation scripts in `tools/`, and the tests in `tests/`.
+calibration and validation scripts in `tools/`, the tests in `tests/`, and the
+Windows download's batch files and build script in `packaging/windows/`.
+`python packaging/windows/build.py v<version>` builds the download of a
+release into `build/`; it runs on Windows, and pins Python, Deno and the
+libraries (`packaging/windows/constraints.txt`).
 
 ## Licence and credits
 
@@ -165,7 +194,9 @@ in `src/echo_voice/` come from RAVDESS (CC BY-NC-SA 4.0), VoxSim and VCC2018
 (CC BY 4.0), PTDB-TUG and Hillenbrand et al. (1995); none of their recordings
 are included. The test clips in `tests/data/arctic` are from CMU ARCTIC, a
 corpus of read speech from Carnegie Mellon University (Kominek and Black,
-2004), under the licence in that folder.
+2004), under the licence in that folder. The Windows download also contains
+Python, Deno, the Microsoft C++ runtime and Echo's libraries, each under its
+own licence; its `THIRD-PARTY-NOTICES.txt` lists them.
 
 ## References
 

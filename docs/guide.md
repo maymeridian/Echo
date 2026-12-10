@@ -126,15 +126,16 @@ downloading it.
 
 ### When links stop working
 
-YouTube changes often, and an outdated yt-dlp stops working. Update it in
-Echo's environment with:
+YouTube changes often, and an outdated yt-dlp stops working. In the Windows
+download, close Echo and open `Update yt-dlp.bat`. In an installation from
+source, update it in Echo's environment with:
 
 ```bash
 python -m pip install -U "yt-dlp[default]"
 ```
 
 For YouTube, yt-dlp also needs a JavaScript runtime; it uses whichever of
-Node, Deno, Bun or QuickJS is installed.
+Node, Deno, Bun or QuickJS is installed. The Windows download includes Deno.
 
 ### Recordings with more than one speaker
 
