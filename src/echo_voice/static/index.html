@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Echo</title>
-  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect x='1' y='6' width='2' height='4' rx='1' fill='%23d9480f'/%3E%3Crect x='5' y='3' width='2' height='10' rx='1' fill='%23d9480f'/%3E%3Crect x='9' y='1' width='2' height='14' rx='1' fill='%23d9480f'/%3E%3Crect x='13' y='5' width='2' height='6' rx='1' fill='%23d9480f'/%3E%3C/svg%3E">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect x='1' y='6' width='2' height='4' rx='1' fill='%23d0440e'/%3E%3Crect x='5' y='3' width='2' height='10' rx='1' fill='%23d0440e'/%3E%3Crect x='9' y='1' width='2' height='14' rx='1' fill='%23d0440e'/%3E%3Crect x='13' y='5' width='2' height='6' rx='1' fill='%23d0440e'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -29,13 +29,14 @@
       </nav>
       <div id="mic-box" class="mic-box">
         <label for="mic-select">Microphone</label>
-        <select id="mic-select" aria-describedby="mic-note"><option value="">The browser's choice</option></select>
+        <select id="mic-select" aria-describedby="mic-note"><option value="">System default</option></select>
         <div class="mic-row">
           <button id="mic-test" class="btn" type="button" title="Open the microphone for a few seconds and show its level. Nothing is recorded.">Test</button>
           <div class="meter" aria-hidden="true"><div id="mic-level"></div></div>
           <button id="mic-off" class="btn" type="button" title="Let go of the microphone now" hidden>Turn off</button>
         </div>
         <p id="mic-note" class="fine" role="status"></p>
+        <button id="mic-settings" class="btn small" type="button" hidden>Open microphone settings</button>
         <label class="auto-stop" title="A take ends about a second after your last word. The button and Space still stop it at any moment."><input id="auto-stop" type="checkbox" checked> Stop a take when I finish speaking</label>
       </div>
       <p class="fine sidebar-foot">A voice is one person or character: the lines you practise, the recordings they came from, and your voice score across them. <span id="version" class="version"></span></p>
@@ -141,10 +142,11 @@
               <button class="btn get" type="submit">Get lines</button>
             </form>
             <div class="row">
-              <label class="btn"><input id="new-file" type="file" accept="audio/*,video/*" hidden>Upload a file</label>
+              <button id="upload" class="btn" type="button">Upload a file</button>
+              <input id="new-file" type="file" accept="audio/*,video/*" hidden>
               <button id="new-record" class="btn" type="button">Record a clip</button>
             </div>
-            <p class="fine">A video or recording over a minute long is split into lines to pick from. A short clip becomes one line.</p>
+            <p class="fine">A video or recording over a minute long is split into lines to pick from. A short clip becomes one line. You can also drop a file here.</p>
           </section>
           <section id="recordings-wrap" class="recordings-wrap" hidden aria-labelledby="rec-head">
             <h3 id="rec-head">Recordings</h3>
@@ -377,6 +379,19 @@
       <section id="check-result" class="check-result" hidden></section>
     </main>
   </div>
+
+  <!-- A question over the page: see ask() in app.js. -->
+  <dialog id="ask" class="ask" aria-labelledby="ask-title" aria-describedby="ask-text">
+    <form id="ask-form" method="dialog">
+      <h2 id="ask-title"></h2>
+      <p id="ask-text"></p>
+      <input id="ask-input" type="text" maxlength="500" aria-labelledby="ask-title">
+      <div class="ask-buttons">
+        <button id="ask-no" class="btn" type="button">Cancel</button>
+        <button id="ask-yes" class="btn primary" type="submit"></button>
+      </div>
+    </form>
+  </dialog>
   <script type="module" src="app.js"></script>
 </body>
 </html>

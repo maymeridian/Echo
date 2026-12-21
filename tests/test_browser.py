@@ -67,7 +67,8 @@ def open_page(tmp_path, samples):
                 continue
         if browser is None:
             pytest.skip("neither Edge nor Chrome is installed")
-        # 3. A page that records every error, and answers every dialog.
+        # 3. A page that records every error. A browser dialog counts as one: Echo asks its
+        # questions on the page (answer), because they would name 127.0.0.1 in the app.
         context = browser.new_context(permissions=["microphone"])
         page = context.new_page()
         page.errors = []
@@ -75,14 +76,12 @@ def open_page(tmp_path, samples):
         page.on("console", lambda msg: msg.type == "error" and page.errors.append(msg.text))
         page.on("response", lambda r: r.status >= 400 and page.errors.append(f"{r.status} {r.url}"))
 
-        def answer(dialog):
-            """Confirm every question; a prompt gets its suggested answer."""
-            if dialog.type == "prompt":
-                dialog.accept(dialog.default_value)
-            else:
-                dialog.accept()
+        def refuse(dialog):
+            """Record a browser dialog as an error, and close it."""
+            page.errors.append(f"browser dialog: {dialog.message}")
+            dialog.dismiss()
 
-        page.on("dialog", answer)
+        page.on("dialog", refuse)
         # 4. Every time the page asks the browser for a microphone, and which one it asked
         # for.
         page.add_init_script(
@@ -132,6 +131,31 @@ def record(
     page.click(button)
 
 
+def answer(page, yes: bool = True, text: str | None = None) -> None:
+    """Answer the question over the page: go ahead, with `text` typed in its box, or cancel."""
+    page.wait_for_selector("#ask[open]")
+    if text is not None:
+        page.fill("#ask-input", text)
+    page.click("#ask-yes" if yes else "#ask-no")
+    page.wait_for_selector("#ask:not([open])", state="attached")
+
+
+def hold(page, url: str) -> list:
+    """Hold the page's next requests to `url`; each is in the list returned, to be let go
+    with continue_()."""
+    held = []
+    page.route(url, lambda route: held.append(route))
+    return held
+
+
+def wait_until(page, done, seconds: float = 20) -> None:
+    """Wait until `done()` is true, letting the page carry on meanwhile."""
+    deadline = time.time() + seconds
+    while not done():
+        assert time.time() < deadline
+        page.wait_for_timeout(50)
+
+
 def make_voice(page, server, name: str) -> None:
     """From a fresh start: the first-voice form, then the voice's page."""
     page.goto(server)
@@ -153,6 +177,20 @@ def a_line(server, tmp_path, name: str = "Mic") -> None:
         content=clip.read_bytes(),
         timeout=120,
     )
+
+
+def two_lines(server, tmp_path) -> list[dict]:
+    """A voice "Two" with two lines of the synthetic voice, at 120 and 240 Hz."""
+    made = httpx.post(f"{server}/api/voices", json={"name": "Two"}).json()
+    lines = []
+    for f0 in (120, 240):
+        clip = tmp_path / f"line{f0}.wav"
+        sf.write(clip, voice(f0=f0), SR, subtype="PCM_16")
+        params = {"name": f"line at {f0}", "voice": made["id"]}
+        body = clip.read_bytes()
+        answer = httpx.post(f"{server}/api/targets", params=params, content=body, timeout=120)
+        lines.append(answer.json())
+    return lines
 
 
 def a_real_line(server) -> dict:
@@ -259,6 +297,10 @@ def test_make_a_voice_add_a_clip_and_practise_it(server, page, tmp_path):
     page.click("#voice-lines .vline .practise")
     page.wait_for_selector("#practice:not([hidden])")
     page.click("#delete-target")
+    answer(page, yes=False)  # changed my mind: it is still there
+    assert page.is_visible("#practice")
+    page.click("#delete-target")
+    answer(page)
     page.wait_for_selector("#voice:not([hidden])")
     assert "No lines yet" in page.text_content("#voice-lines")
     assert page.errors == []
@@ -454,6 +496,7 @@ def test_a_long_recording_becomes_lines_to_add_to_the_voice(server, page, tmp_pa
     assert first.locator(".practise").text_content() == "Open"
     assert "best" in first.locator(".tag.done").text_content()
     page.click("#delete-source")
+    answer(page)
     page.wait_for_selector("#voice:not([hidden])")  # the lines stay with the voice
     assert page.locator("#voice-lines .vline").count() == 4 and page.is_hidden("#recordings-wrap")
     assert page.is_hidden("#suggest-wrap")
@@ -494,11 +537,13 @@ def test_a_voice_check_averages_one_take_on_each_line(server, page):
         assert page.is_disabled("#record")  # one take each
         scores.append(int(page.text_content("#check-step").split(":")[1].split(".")[0]))
         assert page.is_hidden("#result")
-        page.click("#check-next")
+        page.dblclick("#check-next") if n == 3 else page.click("#check-next")
 
     # 3. The result is the average of the three, and becomes the voice's score.
     page.wait_for_selector("#check-result:not([hidden])", timeout=30000)
     assert page.locator(".check-lines li").count() == 3
+    # A double click on the last button saved the check once.
+    assert len(httpx.get(f"{server}/api/voices/{made['id']}").json()["checks"]) == 1
     average = int(page.text_content("#check-result .score span"))
     assert abs(average - sum(scores) / 3) <= 1  # the scores shown are whole numbers
     assert "average of 3 lines" in page.text_content("#check-result .score small")
@@ -532,11 +577,18 @@ def test_warming_up_shows_live_pitch_and_saves_nothing(server, page, tmp_path):
         timeout=10000,
     )
     # Resonance shows live too, read in the browser. The microphone plays the
-    # target's own vowels at another pitch, so it sits close to level.
-    page.wait_for_function("!document.querySelector('#live-res').hidden", timeout=10000)
-    said = page.text_content("#live-res-text")
-    assert said.startswith("Resonance so far: about "), said
-    assert "level" in said or int(said.split("about ")[1].split("%")[0]) <= 6, said
+    # target's own vowels at another pitch, so it settles close to level (within 6%). It plays
+    # them over and over, and can be anywhere in the line when the warm-up starts, so the
+    # first readings may compare different vowels.
+    page.wait_for_function(
+        """() => {
+          const said = document.querySelector('#live-res-text').textContent;
+          const gap = said.match(/^Resonance so far: about (level|\\d+%)/);
+          return !document.querySelector('#live-res').hidden && gap
+            && (gap[1] === 'level' || parseInt(gap[1], 10) <= 6);
+        }""",
+        timeout=15000,
+    )
     assert page.is_disabled("#record")
 
     # 3. Stopped, nothing was kept.
@@ -609,6 +661,7 @@ def test_a_pasted_link_becomes_a_voice_and_its_speakers_are_told_apart(server, p
         # 5. And bdl as a voice of his own.
         bdl = page.locator("#speakers-card .speaker").nth(0)
         bdl.locator("button:has-text('Make a separate voice')").click()
+        answer(page)  # with the name it suggests
         page.wait_for_function(
             "document.querySelector('#voice-name').textContent === 'Brad and Sally, speaker 1'",
             timeout=60000,
@@ -625,6 +678,270 @@ def test_a_pasted_link_becomes_a_voice_and_its_speakers_are_told_apart(server, p
         assert page.errors == []
     finally:
         web.shutdown()
+
+
+def test_a_video_that_failed_can_be_tried_again_or_removed(server, page, tmp_path):
+    """A link that couldn't be downloaded says so, and offers to try it again or remove it."""
+    import functools
+    import http.server
+    import socketserver
+
+    # 1. A link to a file that isn't there yet.
+    folder = tmp_path / "web"
+    folder.mkdir()
+    handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=str(folder))
+    handler.log_message = lambda *args: None
+    web = socketserver.TCPServer(("127.0.0.1", 0), handler)
+    threading.Thread(target=web.serve_forever, daemon=True).start()
+    try:
+        page.goto(server)
+        page.wait_for_selector("#empty:not([hidden])")
+        link = f"http://127.0.0.1:{web.server_address[1]}/Late.wav"
+        page.fill("#first-voice-name", link)
+        page.click("#first-voice-form button[type=submit]")
+        page.wait_for_selector("#recordings .rec-actions", timeout=60000)
+        row = page.locator("#recordings .recording")
+        assert "Couldn't download that" in row.text_content()
+        assert link in row.locator(".video-link").text_content()  # it has no title to show
+        assert row.locator("button").all_text_contents() == [
+            "Try again",
+            "Update downloader and try again",
+            "Remove",
+        ]
+
+        # 2. Once the file is there, trying again works, and names the voice after it.
+        sf.write(folder / "Late.wav", compilation(), SR, subtype="PCM_16")
+        row.locator("button", has_text="Try again").first.click()
+        page.wait_for_function(
+            "document.querySelector('#voice-name').textContent === 'Late'", timeout=120000
+        )
+        page.wait_for_selector("#voice-lines .vline", timeout=120000, state="attached")
+
+        # 3. Another that fails is removed, without a question: there is nothing in it to lose.
+        page.click("#voice-tabs [data-tab=add]")
+        page.fill("#new-link", link.replace("Late", "Never"))
+        page.click("#link-form button")
+        page.wait_for_selector("#recordings .rec-actions", timeout=60000)
+        page.locator("#recordings .rec-actions button", has_text="Remove").click()
+        page.wait_for_function("document.querySelectorAll('#recordings .recording').length === 1")
+        assert page.errors == []
+    finally:
+        web.shutdown()
+
+
+def test_a_voice_is_renamed_and_deleted_on_the_page(server, page):
+    """Renaming and deleting a voice ask on the page itself, and cancelling changes nothing."""
+    make_voice(page, server, "Before")
+    page.click("#rename-voice")
+    answer(page, yes=False)
+    assert page.text_content("#voice-name") == "Before"
+    page.click("#rename-voice")
+    assert page.input_value("#ask-input") == "Before"
+    answer(page, text="After")
+    page.wait_for_function("document.querySelector('#voice-name').textContent === 'After'")
+    # Enter cancels a deletion: Cancel has the keyboard, not Delete.
+    page.click("#delete-voice")
+    page.wait_for_selector("#ask[open]")
+    page.keyboard.press("Enter")
+    page.wait_for_selector("#ask:not([open])", state="attached")
+    assert page.is_visible("#voice") and page.locator("#voices .voice-btn").count() == 1
+    page.click("#delete-voice")
+    answer(page)
+    page.wait_for_selector("#empty:not([hidden])")
+    assert page.errors == []
+
+
+def test_space_records_after_a_button_was_clicked(server, page, tmp_path):
+    """Space starts a take after the target was played with the mouse; a button reached with
+    the keyboard still answers to Space itself."""
+    a_line(server, tmp_path)
+    open_the_line(page, server)
+    page.click("#play-target")
+    page.keyboard.press("Space")
+    page.wait_for_function("document.querySelector('#status').textContent.startsWith('Recording')")
+    page.wait_for_timeout(2500)  # long enough to score
+    page.keyboard.press("Space")
+    page.wait_for_selector("#result:not([hidden])", timeout=30000)
+    page.focus("#warmup")
+    page.keyboard.press("Space")
+    page.wait_for_function("document.querySelector('#status').textContent.startsWith('Warming up')")
+    page.click("#warmup")
+    assert page.errors == []
+
+
+# --- WORK UNDER WAY, AND A SERVER THAT FAILS ---
+
+
+def test_adding_a_line_does_not_interrupt_a_take(server, page, tmp_path):
+    """A clip still being cleaned when a take is recorded on another line is added quietly: the
+    take goes on and is scored, and the page stays where it is."""
+    # 1. Add a clip, held up on its way, and go to another line meanwhile.
+    a_line(server, tmp_path)
+    page.goto(server)
+    page.click("#voices .voice-btn")
+    page.wait_for_selector("#voice:not([hidden])")
+    held = hold(page, "**/api/targets?*")
+    page.set_input_files("#new-file", str(tmp_path / "target.wav"))
+    page.wait_for_selector("#trim:not([hidden])")
+    page.click("#trim-use")
+    wait_until(page, lambda: held)
+    page.click("#voices .voice-btn")
+    page.click("#voice-lines .vline .practise")
+    page.wait_for_selector("#practice:not([hidden])")
+
+    # 2. The clip is added while a take is being recorded.
+    page.click("#record")
+    page.wait_for_function("document.querySelector('#status').textContent.startsWith('Recording')")
+    held[0].continue_()
+    wait_until(page, lambda: len(httpx.get(f"{server}/api/targets").json()) == 2)
+    page.wait_for_timeout(2500)
+    assert page.text_content("#status").startswith("Recording")
+    page.click("#record")
+    page.wait_for_selector("#result:not([hidden])", timeout=20000)
+
+    # 3. Both lines are on the voice's page.
+    page.click("#crumb")
+    page.wait_for_selector("#voice:not([hidden])")
+    assert page.locator("#voice-lines .vline").count() == 2
+    assert page.errors == []
+
+
+def test_a_take_the_server_fails_on_can_be_sent_again(server, page, tmp_path):
+    """A take isn't lost when the server fails: the message offers to send it again."""
+    a_line(server, tmp_path)
+    open_the_line(page, server)
+    page.route("**/takes", lambda route: route.fulfill(status=500, body="broken"))
+    record(page, "#record")
+    page.wait_for_selector("#status .btn:has-text('Try again')", timeout=20000)
+    assert "Something went wrong inside Echo" in page.text_content("#status")
+    assert page.is_hidden("#result") and page.is_enabled("#record")
+    page.unroute("**/takes")
+    page.click("#status .btn")
+    page.wait_for_selector("#result:not([hidden])", timeout=20000)
+    assert page.text_content("#status") == ""
+    assert not [e for e in page.errors if "500" not in e]
+
+
+def test_a_line_keeps_its_own_guide_when_another_loads_late(server, page, tmp_path):
+    """A guide that arrives after another line was opened doesn't replace that line's."""
+    first, second = two_lines(server, tmp_path)
+    held = hold(page, f"**/api/targets/{first['id']}/profile")
+    page.goto(server)
+    page.click("#voices .voice-btn")
+    page.wait_for_selector("#voice:not([hidden])")
+    page.click(".vline .practise >> nth=0")
+    wait_until(page, lambda: held)
+    page.click("#crumb")
+    page.click(".vline .practise >> nth=1")
+    page.wait_for_function("/^(A♯3|B3)$/.test(document.querySelector('#note-name').textContent)")
+    held[0].continue_()
+    page.wait_for_timeout(1000)
+    assert page.text_content("#note-name") in ("A♯3", "B3")  # 240 Hz, not the first line's 120
+    assert page.errors == []
+
+
+def test_a_file_is_added_from_the_keyboard_or_by_dropping_it(server, page, tmp_path):
+    """The upload button works from the keyboard; a file dropped on a voice's page is added,
+    and one dropped elsewhere is explained rather than opened in place of Echo."""
+    a_line(server, tmp_path)
+    page.goto(server)
+    drop = """([bytes, selector]) => {
+        const data = new DataTransfer();
+        data.items.add(new File([new Uint8Array(bytes)], 'a clip.wav', { type: 'audio/wav' }));
+        const event = { dataTransfer: data, bubbles: true, cancelable: true };
+        const over = new DragEvent('dragover', event), dropped = new DragEvent('drop', event);
+        const target = document.querySelector(selector);
+        target.dispatchEvent(over);
+        target.dispatchEvent(dropped);
+        return [over.defaultPrevented, dropped.defaultPrevented];
+    }"""
+    clip = [list((tmp_path / "target.wav").read_bytes()), "main"]
+
+    # 1. Dropped on the home page: nothing is opened, and the message says where to drop it.
+    page.wait_for_selector("#home:not([hidden])")
+    assert page.evaluate(drop, clip) == [True, True]
+    assert "Open a voice first" in page.text_content("#status")
+
+    # 2. Dropped on a voice's page.
+    page.click("#voices .voice-btn")
+    page.wait_for_selector("#voice:not([hidden])")
+    assert page.text_content("#status") == ""  # the message stayed behind
+    assert page.evaluate(drop, clip) == [True, True]
+    page.wait_for_selector("#trim:not([hidden])")
+    page.click("#trim-cancel")
+    page.wait_for_selector("#voice:not([hidden])")
+
+    # 3. Chosen with the keyboard.
+    page.click("[data-tab=add]")
+    page.focus("#upload")
+    with page.expect_file_chooser() as chooser:
+        page.keyboard.press("Enter")
+    chooser.value.set_files(str(tmp_path / "target.wav"))
+    page.wait_for_selector("#trim:not([hidden])")
+    assert page.errors == []
+
+
+def test_a_recording_being_processed_leaves_the_rest_of_the_page_alone(server, page, tmp_path):
+    """While a recording is processed, its progress is followed without disturbing the keyboard
+    or a clip playing; when it is done, the page shows it and the keyboard stays put."""
+    lines = two_lines(server, tmp_path)
+    made = httpx.get(f"{server}/api/voices").json()[0]["id"]
+    asked = [0]
+    recording = {
+        "id": "abc",
+        "name": "A video",
+        "created": "2026-12-01T10:00:00+00:00",
+        "voice_id": made,
+        "link": None,
+        "speakers": [],
+        "speaker": 0,
+        "count": 7,
+        "error": None,
+        "can_retry": False,
+    }
+
+    def now() -> dict:
+        """The recording as it now is: 1% further each time, and done after `done` asks."""
+        if asked[0] >= done:
+            return recording | {"status": "ready", "progress": None}
+        return recording | {"status": "transcribing", "progress": asked[0] / 100}
+
+    def the_voice(route):
+        """The voice's page, with the recording in it."""
+        asked[0] += 1
+        body = route.fetch().json() | {"recordings": [now()]}
+        route.fulfill(json=body)
+
+    # 1. The voice's page with a recording under way; the second line is played.
+    done = 10**6
+    page.route("**/api/sources", lambda route: route.fulfill(json=[now()]))
+    page.route(f"**/api/voices/{made}", the_voice)
+    page.goto(server)
+    page.click("#voices .voice-btn")
+    page.wait_for_selector("#voice:not([hidden])")
+    page.focus("#voice-lines .vline .play >> nth=1")
+    page.evaluate("HTMLMediaElement.prototype.play = async () => {}")  # a clip that never ends
+    page.keyboard.press("Enter")
+    focused = "[...document.querySelectorAll('#voice-lines .play')].indexOf(document.activeElement)"
+    marks = "[...document.querySelectorAll('#voice-lines .play')].map(b => b.textContent).join('')"
+    assert page.evaluate(marks) == "▶■" and page.evaluate(focused) == 1
+
+    # 2. Progress is followed, and nothing else on the page is made anew.
+    page.evaluate("document.activeElement.kept = true")
+    page.wait_for_function(
+        "/finding lines [3-9]%/.test(document.querySelector('#recordings small').textContent)",
+        timeout=20000,
+    )
+    assert page.evaluate("document.activeElement.kept === true")
+
+    # 3. Done: the list is drawn again, with the keyboard and the playing clip where they were.
+    done = 0
+    page.wait_for_function(
+        "document.querySelector('#recordings small').textContent.startsWith('7 lines found')",
+        timeout=20000,
+    )
+    assert page.evaluate(marks) == "▶■" and page.evaluate(focused) == 1
+    assert len(lines) == 2 and page.errors == []
 
 
 # --- THE TRAINER ---
@@ -696,7 +1013,7 @@ def test_the_microphone_is_opened_once_chosen_once_and_remembered(server, page, 
 
     # 2. The microphones are listed by name now. Choosing one opens it and shows its level.
     names = page.locator("#mic-select option").all_text_contents()
-    assert names[0] == "The browser's choice" and len(names) >= 2 and all(names)
+    assert names[0] == "System default" and len(names) >= 2 and all(names)
     page.select_option("#mic-select", index=1)
     chosen = page.input_value("#mic-select")
     page.wait_for_function(
@@ -839,6 +1156,22 @@ def test_a_trainer_attempt_stops_by_itself(server, pausing_page):
     )
     page.wait_for_selector("#train-attempts li", timeout=20000)
     assert len(httpx.get(f"{server}/api/targets/{line['id']}/drills").json()) == 1
+
+    # 3. Leave the trainer while the next attempt is being measured: a take can be recorded as
+    # soon as that is done.
+    held = hold(page, "**/drill?*")
+    page.click("#mic-off")
+    page.wait_for_timeout(1500)
+    page.click("#train-say")
+    page.wait_for_function("document.querySelector('#train-say-label').textContent === 'Stop'")
+    page.wait_for_timeout(1500)
+    page.click("#train-say")
+    wait_until(page, lambda: held)
+    page.click("#train-crumb")
+    page.wait_for_selector("#train", state="hidden")
+    assert page.is_disabled("#record")
+    held[0].continue_()
+    page.wait_for_selector("#record:not([disabled])", timeout=20000)
     assert page.errors == []
 
 

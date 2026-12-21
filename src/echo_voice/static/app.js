@@ -95,6 +95,7 @@ let session = null; // { kind: "take" | "target" | "warmup", recorder, timer, ta
 let opening = null; // what the microphone is opening for, or null
 let measuring = false; // a take or a trainer attempt is being scored
 let page = 0; // goes up whenever a page is left, so work started on it can tell
+let desktop = false; // the page is in the Windows app's window, not a browser
 let live = null; // { points: [{t, f0, f}], started, onset, done, listener, target }
 // The open line's F1-F3 through time, as the browser reads them: { id, ceiling, frames }.
 let targetTrack = null;
@@ -114,10 +115,76 @@ function show(view) {
   window.scrollTo(0, 0);
 }
 
-/** Put a message in the status line, red when it is an error. */
+const NOTE_SECONDS = 10; // how long a message that needs nothing done stays up
+let statusTimer = null; // clears such a message
+
+/**
+ * Put a message in the strip at the top of the page. An error, in red, stays until
+ * something else happens; other news goes after NOTE_SECONDS.
+ */
 function setStatus(message, isError = false) {
+  clearTimeout(statusTimer);
   $("#status").textContent = message;
   $("#status").classList.toggle("error", isError);
+  if (message && !isError) statusTimer = setTimeout(() => setStatus(""), NOTE_SECONDS * 1000);
+}
+
+/** The same for something under way: it stays until the next message says how it went. */
+function setBusy(message) {
+  setStatus(message);
+  clearTimeout(statusTimer);
+}
+
+/** Take a message down, unless another has replaced it. */
+function clearStatus(message) {
+  if ($("#status").textContent === message) setStatus("");
+}
+
+/** Say what went wrong, with a button that tries it again when that can help (api). */
+function setFailed(err, again) {
+  setStatus(err.message, true);
+  if (!err.again) return;
+  const button = el("button", { type: "button", className: "btn small", textContent: "Try again" });
+  button.onclick = again;
+  $("#status").append(" ", button);
+}
+
+// Whether the page is still as it was when some work on it began at `at` (`page`), and nothing
+// is being recorded, trimmed or asked on it: only then may that work open another page.
+const undisturbed = (at) =>
+  page === at && !session && !drillRec && !opening && !trimming && !$("#ask").open;
+
+/**
+ * Ask a question over the page. With `value`, there is a box to type in, holding it.
+ * `yes` labels the button that goes ahead, and `danger` marks one that deletes something:
+ * Cancel is then the button Enter presses. Resolves to true, or to the text typed; to null
+ * when it is cancelled or the box is left empty.
+ */
+function ask({ title, text = "", yes = "OK", value = null, danger = false }) {
+  const dialog = $("#ask");
+  const input = $("#ask-input");
+  // 1. The question.
+  $("#ask-title").textContent = title;
+  $("#ask-text").textContent = text;
+  $("#ask-text").hidden = !text;
+  $("#ask-yes").textContent = yes;
+  $("#ask-yes").classList.toggle("danger", danger);
+  input.hidden = value == null;
+  input.value = value ?? "";
+  // 2. The answer.
+  return new Promise((resolve) => {
+    let answer = null;
+    $("#ask-form").onsubmit = (e) => {
+      e.preventDefault();
+      answer = value == null ? true : input.value.trim() || null;
+      dialog.close();
+    };
+    $("#ask-no").onclick = () => dialog.close();
+    dialog.onclose = () => resolve(answer);
+    dialog.showModal();
+    if (value != null) input.select();
+    else $(danger ? "#ask-no" : "#ask-yes").focus();
+  });
 }
 
 // The note names, from C, by semitone.
@@ -162,14 +229,24 @@ async function problem(res) {
     }
     return detail || res.statusText;
   } catch {
+    if (res.status >= 500) return `Something went wrong inside Echo (error ${res.status}).`;
     return res.statusText || `Error ${res.status}`;
   }
 }
 
-/** Fetch from the server: its JSON answer, or null for 204; throws what went wrong. */
+/**
+ * Fetch from the server: its JSON answer, or null for 204; throws what went wrong. The error's
+ * `again` says whether the same request may work later: the server failed or didn't answer,
+ * rather than turned it down.
+ */
 async function api(path, options) {
-  const res = await fetch(path, options);
-  if (!res.ok) throw new Error(await problem(res));
+  let res;
+  try {
+    res = await fetch(path, options);
+  } catch {
+    throw Object.assign(new Error("Echo isn't answering."), { again: true });
+  }
+  if (!res.ok) throw Object.assign(new Error(await problem(res)), { again: res.status >= 500 });
   return res.status === 204 ? null : res.json();
 }
 
@@ -185,6 +262,8 @@ const send = (path, method, body) =>
 const postWav = (path, wav) =>
   api(path, { method: "POST", headers: { "Content-Type": "audio/wav" }, body: wav });
 
+let listed = false; // the lists have been loaded; until then no voices doesn't mean none
+
 /** Reload every voice, line and recording, and redraw the sidebar. */
 async function refreshLists() {
   [voices, targets, sources] = await Promise.all([
@@ -192,6 +271,7 @@ async function refreshLists() {
     api("/api/targets"),
     api("/api/sources"),
   ]);
+  listed = true;
   renderSidebar();
 }
 
@@ -265,10 +345,32 @@ const QUIET = 0.0002; // a microphone whose loudest sample stays under this is g
 // - A browser told to remember stops asking which microphone, and hands over
 //   the system's default. On a computer with virtual audio devices (streaming
 //   and headset software add them) that is often one that hears nothing.
-const mic = { stream: null, devices: [], timer: null, note: "", testing: null, opening: null };
+const mic = {
+  stream: null,
+  devices: [],
+  timer: null,
+  note: "",
+  blocked: false, // the last time it was asked for, it was refused
+  testing: null,
+  opening: null,
+};
 
 // Whether the shared stream is open and still live.
 const micLive = () => Boolean(mic.stream?.getAudioTracks().some((t) => t.readyState === "live"));
+/** Run `fn` at the next frame, or in 200 ms if none comes: a hidden window draws none, and a
+ * take must still hear that the line has ended. */
+function soon(fn) {
+  let timer = null;
+  const frame = requestAnimationFrame(() => {
+    clearTimeout(timer);
+    fn();
+  });
+  timer = setTimeout(() => {
+    cancelAnimationFrame(frame);
+    fn();
+  }, 200);
+}
+
 // The microphone's name, for messages.
 const micLabel = () =>
   mic.stream?.getAudioTracks()[0]?.label || stored.get("echo.mic.label") || "the microphone";
@@ -276,6 +378,12 @@ const micLabel = () =>
 /** What to tell the person when the microphone wouldn't open, from the browser's error. */
 function micProblem(err) {
   if (err?.name === "NotAllowedError" || err?.name === "SecurityError") {
+    if (desktop) {
+      return (
+        "Windows is blocking the microphone. In its microphone settings, turn on " +
+        "“Let desktop apps access your microphone”, then try again."
+      );
+    }
     return (
       "The browser is blocking the microphone for this page. " +
       "Allow it (the microphone icon in the address bar), then try again."
@@ -292,7 +400,7 @@ function micProblem(err) {
   }
   return (
     "Couldn't open the microphone. " +
-    "Choose another one on the left, or allow it for this page, and try again."
+    "Choose another one on the left, and try again."
   );
 }
 
@@ -330,7 +438,13 @@ async function alwaysAllowed() {
 function openMic() {
   clearTimeout(mic.timer);
   if (micLive()) return Promise.resolve(mic.stream);
-  mic.opening ??= openMicNow().finally(() => (mic.opening = null));
+  mic.opening ??= openMicNow()
+    .catch((err) => {
+      mic.blocked = err?.name === "NotAllowedError";
+      renderMic();
+      throw err;
+    })
+    .finally(() => (mic.opening = null));
   return mic.opening;
 }
 
@@ -341,6 +455,7 @@ async function openMicNow() {
   const wanted = stored.get("echo.mic");
   const name = stored.get("echo.mic.label");
   mic.note = "";
+  mic.blocked = false;
   let stream = null;
 
   // 1. The chosen microphone, by its id.
@@ -372,7 +487,7 @@ async function openMicNow() {
         stream = again;
       } catch {}
     } else if (wanted && name && got.label !== name && !asked) {
-      mic.note = `“${name}” isn't connected. This is the browser's default instead.`;
+      mic.note = `“${name}” isn't connected. This is the system's default instead.`;
     }
     const now = stream.getAudioTracks()[0];
     const id = now.getSettings().deviceId;
@@ -491,7 +606,7 @@ class Recorder {
         const frame = recent.map((x) => x / peak);
         onPitch(yin(frame, rate)?.f0 ?? null, buffer, rate);
       }
-      requestAnimationFrame(tick);
+      soon(tick);
     };
     tick();
   }
@@ -533,7 +648,7 @@ function renderMic() {
   const busy = Boolean(session || drillRec);
   const chosen = stored.get("echo.mic") || "";
   const name = stored.get("echo.mic.label");
-  const options = [el("option", { value: "", textContent: "The browser's choice" })];
+  const options = [el("option", { value: "", textContent: "System default" })];
   mic.devices.forEach((d, i) => {
     const label = d.label || `Microphone ${i + 1}`;
     options.push(el("option", { value: d.deviceId, textContent: label }));
@@ -549,6 +664,7 @@ function renderMic() {
   $("#mic-test").textContent = mic.testing ? "Stop" : "Test";
   $("#mic-test").disabled = busy;
   $("#mic-off").hidden = !micLive() || busy || Boolean(mic.testing);
+  $("#mic-settings").hidden = !(desktop && mic.blocked);
   $("#mic-box").classList.toggle("attention", Boolean(mic.note));
   const on = micLive()
     ? `On: ${mic.stream.getAudioTracks()[0].label || "the microphone"}. ` +
@@ -557,10 +673,10 @@ function renderMic() {
   $("#mic-note").textContent =
     mic.note ||
     on ||
-    (chosen ? "" : "If the browser picks the wrong one, choose yours here. Echo remembers it.");
+    (chosen ? "" : "If that isn't yours, choose it here. Echo remembers it.");
 }
 
-/** Use the microphone with this id ("" for the browser's choice), and test it. */
+/** Use the microphone with this id ("" for the system's default), and test it. */
 async function chooseMic(id) {
   const device = mic.devices.find((d) => d.deviceId === id);
   stored.set("echo.mic", id);
@@ -690,10 +806,15 @@ function renderSidebar() {
         el("small", { textContent: v.line_count ? plural(v.line_count, "line") : "no lines yet" }),
       );
       button.setAttribute("aria-current", String(v.id === openId));
-      button.onclick = () => openVoice(v.id);
+      button.onclick = async () => (await mayLeave()) && openVoice(v.id);
       return el("li", {}, button);
     }),
   );
+}
+
+/** Asks before a voice check with scored lines is left through the sidebar. */
+async function mayLeave() {
+  return !check?.results.some(Boolean) || askToStopCheck();
 }
 
 /** Show or hide the sidebar's box for a new voice. */
@@ -716,10 +837,11 @@ async function startVoice(text) {
 
 /** A new voice from a video link: the server downloads it and finds the lines. */
 async function createFromLink(url) {
+  const at = page;
   try {
     const meta = await send("/api/sources/link", "POST", { url });
     await refreshLists();
-    await openVoice(meta.voice_id);
+    if (undisturbed(at)) await openVoice(meta.voice_id);
     setStatus(
       "Echo is getting the voice lines from the video. " +
         "A long video takes a few minutes; you can leave this page meanwhile.",
@@ -754,6 +876,7 @@ function leave() {
   stopLinePlayback();
   stopTrimPlayback();
   trimming = null;
+  if (!measuring) setStatus(""); // a message is about the page it came up on
   // A take, a warm-up or a clip left part-way is kept nowhere: it belonged to
   // the page being left.
   if (session) stopRecording({ discard: true });
@@ -775,6 +898,7 @@ function leave() {
 
 /** Open the home page, or the first screen when there are no voices yet. */
 async function goHome() {
+  if (!listed) return; // still starting: "no voices" isn't known yet
   leave();
   remember("home");
   renderSidebar();
@@ -864,11 +988,15 @@ function setVoiceTab(tab) {
 /** Open a voice's page on `tab`; by default "add" if it has no lines yet, else "practise". */
 async function openVoice(id, tab = null) {
   leave();
+  const at = page;
   try {
-    voice = await api(`/api/voices/${id}`); // a merged voice answers as the one it joined
+    const opened = await api(`/api/voices/${id}`); // a merged voice answers as the one it joined
+    if (page !== at) return; // another page was opened meanwhile
+    voice = opened;
   } catch (err) {
-    setStatus(err.message, true);
-    return goHome();
+    if (page !== at) return;
+    await goHome();
+    return setStatus(err.message, true);
   }
   remember(`voice:${voice.id}`);
   renderSidebar();
@@ -881,9 +1009,13 @@ async function openVoice(id, tab = null) {
 /** Reload the open voice, and redraw its page if it is showing. */
 async function refreshVoice() {
   if (!voice) return;
+  const at = page;
   try {
     const asked = voice.id;
-    voice = await api(`/api/voices/${voice.id}`);
+    const before = settled(voice);
+    const fresh = await api(`/api/voices/${asked}`);
+    if (page !== at) return; // the page was left meanwhile
+    voice = fresh;
     if (voice.id !== asked) {
       // Its video was from a channel that already had a voice: they're one now.
       remember(`voice:${voice.id}`);
@@ -893,10 +1025,32 @@ async function refreshVoice() {
           "so its lines joined that one.",
       );
     }
+    if (settled(voice) === before) {
+      // Only how far a recording has got: the rest of the page is left alone, with the
+      // keyboard and any clip playing on it.
+      renderProgress();
+      renderRecordingNotes();
+      return;
+    }
     voices = voices.map((v) => (v.id === voice.id ? { ...v, ...voice } : v));
     renderSidebar();
-    if (!$("#voice").hidden) renderVoice();
+    if (!$("#voice").hidden) keepingFocus(renderVoice);
   } catch {}
+}
+
+// The voice as text without how far its recordings have got, to tell whether anything else
+// on its page changed.
+const settled = (v) => JSON.stringify(v, (key, value) => (key === "progress" ? undefined : value));
+
+/** Redraw the voice's page, putting the keyboard back where it was in its list. */
+function keepingFocus(render) {
+  const active = document.activeElement;
+  const list = active?.closest("#voice [id]:not(button, input)");
+  // The list's controls, as they are now.
+  const controls = () => [...document.querySelectorAll(`#${list.id} :is(button, input, a)`)];
+  const place = list ? controls().indexOf(active) : -1;
+  render();
+  if (place >= 0 && !active.isConnected) controls()[place]?.focus();
 }
 
 // The steps of processing a video or recording, as [status, label].
@@ -938,7 +1092,8 @@ function renderProgress() {
           textContent:
             s.status === "queued"
               ? "Waiting to start…"
-              : "A long video takes a few minutes. You can leave this page; it carries on.",
+              : "A long video takes a few minutes. You can leave this page; it carries on." +
+                (desktop ? " If you close Echo, it carries on when you open it again." : ""),
         }),
       );
     }),
@@ -948,13 +1103,13 @@ function renderProgress() {
 // "▶ <channel> on YouTube: <title>", opening the video in a new tab.
 function videoLink(s) {
   const site = /youtu\.?be/i.test(s.link) ? "YouTube" : "the web";
-  const title = s.title || s.name;
+  const title = s.title || s.name || s.link; // one that never downloaded has no title
   const a = el("a", {
     href: s.link,
     target: "_blank",
     rel: "noopener",
     className: "video-link",
-    title: `${title}\n${s.link}`,
+    title: title === s.link ? title : `${title}\n${s.link}`,
   });
   // The channel first: a long title is cut short at the end.
   a.textContent = `▶ ${s.channel ? `${s.channel} on ${site}` : site}: ${title}`;
@@ -963,9 +1118,14 @@ function videoLink(s) {
 
 /** Ask for the link to the video a recording came from, and add it. */
 async function addRecordingLink(s) {
-  const url = prompt("Paste the link to the video this recording came from:")?.trim();
+  const url = await ask({
+    title: "Add the video's link",
+    text: `Paste the link to the video “${s.name}” came from.`,
+    value: "",
+    yes: "Add",
+  });
   if (!url) return;
-  setStatus("Looking the video up…");
+  setBusy("Looking the video up…");
   try {
     await send(`/api/sources/${s.id}`, "PATCH", { link: url });
     await refreshVoice();
@@ -984,14 +1144,10 @@ function renderSpeakers() {
     ...multi.map((s) => {
       // 2. A row per speaker: play a sample, and use it or make it a voice of its own.
       const rows = s.speakers.map((sp) => {
-        const play = el("button", { type: "button", className: "play", textContent: "▶" });
-        play.setAttribute("aria-label", `Play speaker ${sp.speaker + 1}`);
-        play.onclick = () =>
-          playUrl(
-            `/api/sources/${s.id}/audio?start=${sp.sample.start}&end=${sp.sample.end}`,
-            play,
-            "voice",
-          );
+        const play = playButton(
+          `/api/sources/${s.id}/audio?start=${sp.sample.start}&end=${sp.sample.end}`,
+          `Play speaker ${sp.speaker + 1}`,
+        );
         const inUse = sp.speaker === s.speaker;
         const actions = el("span", { className: "speaker-actions" });
         if (inUse) actions.append(el("span", { className: "in-use", textContent: "This voice" }));
@@ -1050,7 +1206,7 @@ function renderSpeakers() {
 async function chooseSpeaker(recording, speaker, button) {
   button.disabled = true;
   button.textContent = "Switching…";
-  setStatus(`Switching this voice to speaker ${speaker + 1} and picking their best lines…`);
+  setBusy(`Switching this voice to speaker ${speaker + 1} and picking their best lines…`);
   try {
     const result = await send(`/api/sources/${recording.id}`, "PATCH", { speaker });
     await refreshLists();
@@ -1064,25 +1220,30 @@ async function chooseSpeaker(recording, speaker, button) {
     );
   } catch (err) {
     setStatus(err.message, true);
-    renderSpeakers();
+    if (voice) renderSpeakers();
   }
 }
 
 /** Make another speaker of a recording into a voice of their own, and open it. */
 async function splitSpeaker(recording, speaker, button) {
-  const name = prompt("Name the new voice:", `${voice.name}, speaker ${speaker + 1}`)?.trim();
+  const name = await ask({
+    title: "Name the new voice",
+    value: `${voice.name}, speaker ${speaker + 1}`,
+    yes: "Make it",
+  });
   if (!name) return;
+  const at = page;
   button.disabled = true;
   button.textContent = "Making it…";
-  setStatus(`Making “${name}” and picking its best lines…`);
+  setBusy(`Making “${name}” and picking its best lines…`);
   try {
     const result = await send(`/api/sources/${recording.id}/split`, "POST", { speaker, name });
     await refreshLists();
-    await openVoice(result.voice.id);
+    if (undisturbed(at)) await openVoice(result.voice.id);
     setStatus(`Made “${name}” with ${plural(result.added.length, "line")}.`);
   } catch (err) {
     setStatus(err.message, true);
-    renderSpeakers();
+    if (voice) renderSpeakers();
   }
 }
 
@@ -1352,33 +1513,40 @@ function renderScoreCard() {
   );
 }
 
-let voicePlayer = null; // { audio, button }: a clip playing on the voice's page
+let linePlayer = null; // { audio, url, button }: a clip playing from a list of lines
 
 /** Stop any clip playing from a list of lines, on the voice's page or a recording's. */
 function stopLinePlayback() {
-  for (const player of [linePlayer, voicePlayer]) {
-    if (!player) continue;
-    player.audio.pause();
-    player.button.textContent = "▶";
-  }
-  linePlayer = voicePlayer = null;
+  if (!linePlayer) return;
+  linePlayer.audio.pause();
+  linePlayer.button.textContent = "▶";
+  linePlayer = null;
 }
 
-// Play a clip on a list's ▶ button, which turns into ■; a second click, or
-// another clip, stops it. `which` is "voice" (the voice's page) or "line" (a recording's).
-function playUrl(url, button, which) {
-  const again = (which === "voice" ? voicePlayer : linePlayer)?.button === button;
+/** Play a clip from a list; its ▶ turns into ■. A second click, or another clip, stops it. */
+function playUrl(url, button) {
+  const again = linePlayer?.url === url;
   stopLinePlayback();
   if (again) return; // a second click stops it
-  const audio = new Audio(url);
-  const player = { audio, button };
-  if (which === "voice") voicePlayer = player;
-  else linePlayer = player;
+  const player = { audio: new Audio(url), url, button };
+  linePlayer = player;
   button.textContent = "■";
   // Back to ▶ when it ends or won't play, unless another clip has taken over.
-  const done = () => (voicePlayer === player || linePlayer === player) && stopLinePlayback();
-  audio.onended = done;
-  audio.play().catch(done);
+  const done = () => linePlayer === player && stopLinePlayback();
+  player.audio.onended = done;
+  player.audio.play().catch(done);
+}
+
+/** A list's ▶ button for the clip at `url`. Made again while the clip plays, it is still ■. */
+function playButton(url, label = "Play this line") {
+  const button = el("button", { type: "button", className: "play", textContent: "▶" });
+  button.setAttribute("aria-label", label);
+  button.onclick = () => playUrl(url, button);
+  if (linePlayer?.url === url) {
+    linePlayer.button = button;
+    button.textContent = "■";
+  }
+  return button;
 }
 
 const CHECK_LINES = 5; // the voice check's default number of lines
@@ -1428,10 +1596,7 @@ function renderSuggestions() {
 
   // 2. A row per suggested line.
   const rows = list.map((s) => {
-    const play = el("button", { type: "button", className: "play", textContent: "▶" });
-    play.setAttribute("aria-label", "Play this line");
-    play.onclick = () =>
-      playUrl(`/api/sources/${s.source}/audio?start=${s.start}&end=${s.end}`, play, "voice");
+    const play = playButton(`/api/sources/${s.source}/audio?start=${s.start}&end=${s.end}`);
     const key = `${s.source}:${s.start}`;
     const add = el("button", {
       type: "button",
@@ -1473,16 +1638,18 @@ function renderSuggestions() {
 // refreshes while a recording is processed) doesn't offer the same click again.
 const adding = new Set(); // "<recording>:<start>" of suggested lines being added
 let picking = false; // auto-pick is running
+const retrying = new Set(); // ids of recordings being tried again
 
 /** Add one suggested line to the voice; the server cleans it of the background first. */
 async function addSuggested(s) {
+  const { id } = voice;
   const key = `${s.source}:${s.start}`;
   if (adding.has(key) || picking) return;
   adding.add(key);
   renderSuggestions();
-  setStatus("Adding the line: separating the voice from the background takes a few seconds…");
+  setBusy("Adding the line: separating the voice from the background takes a few seconds…");
   try {
-    await send(`/api/voices/${voice.id}/lines`, "POST", { source: s.source, start: s.start });
+    await send(`/api/voices/${id}/lines`, "POST", { source: s.source, start: s.start });
     await refreshLists();
     await refreshVoice();
     setStatus(`Added “${s.text}”.`);
@@ -1497,21 +1664,23 @@ async function addSuggested(s) {
 /** Add the best suggested lines until the voice has CHECK_LINES. */
 async function autoPick() {
   if (picking) return;
+  const { id } = voice;
   picking = true;
   renderSuggestions();
-  setStatus(
+  setBusy(
     "Picking the best lines: each is separated from the background first, a few seconds a line…",
   );
   try {
-    const { added } = await send(`/api/voices/${voice.id}/autopick`, "POST", {
+    const { added } = await send(`/api/voices/${id}/autopick`, "POST", {
       want: CHECK_LINES,
     });
     await refreshLists();
     await refreshVoice();
+    const card = voiceOf(id); // its page may have been left meanwhile
     setStatus(
       added.length
-        ? `Added ${plural(added.length, "line")}. ${
-            voice.check_set.length >= voice.min_check_lines ? "You can run a voice check now." : ""
+        ? `Added ${plural(added.length, "line")}${card ? ` to “${card.name}”` : ""}. ${
+            card?.check_set.length >= card?.min_check_lines ? "You can run a voice check now." : ""
           }`
         : "There was nothing left to add.",
     );
@@ -1544,9 +1713,7 @@ function renderVoiceLines() {
   // 2. A row per line: play it, tick it for the voice check, practise it, and how it went.
   $("#voice-lines").replaceChildren(
     ...voice.lines.map((line) => {
-      const play = el("button", { type: "button", className: "play", textContent: "▶" });
-      play.setAttribute("aria-label", "Play this line");
-      play.onclick = () => playUrl(`/api/targets/${line.id}/audio`, play, "voice");
+      const play = playButton(`/api/targets/${line.id}/audio`);
       const box = el("input", { type: "checkbox", checked: ticked.has(line.id) });
       box.onchange = () => toggleCheckLine(line.id, box.checked);
       const tick = el(
@@ -1586,16 +1753,96 @@ function renderVoiceLines() {
 
 /** Tick or untick a line for the voice check. */
 async function toggleCheckLine(id, on) {
+  const open = voice.id;
   const ids = voice.lines
     .map((l) => l.id)
     .filter((i) => (i === id ? on : voice.check_set.includes(i)));
+  voice.check_set = ids; // so that ticking another before the answer counts this one
   try {
-    const card = await send(`/api/voices/${voice.id}`, "PATCH", { check_lines: ids });
+    const card = await send(`/api/voices/${open}`, "PATCH", { check_lines: ids });
+    if (voice?.id !== open) return; // its page was left meanwhile
     voice.check_set = card.check_set;
     renderScoreCard();
   } catch (err) {
     setStatus(err.message, true);
   }
+}
+
+/** Process a recording that failed again; with `update`, get the latest downloader first. */
+async function retryRecording(s, update) {
+  if (retrying.has(s.id)) return;
+  retrying.add(s.id);
+  renderRecordings();
+  try {
+    if (update) {
+      setBusy("Updating the video downloader…");
+      const { version } = await api("/api/downloader/update", { method: "POST" });
+      setStatus(`The video downloader is now version ${version}. Trying the link again.`);
+    }
+    await api(`/api/sources/${s.id}/retry`, { method: "POST" });
+    sources = await api("/api/sources"); // it is followed from here on (poll)
+    await refreshVoice();
+  } catch (err) {
+    setStatus(err.message, true);
+  } finally {
+    retrying.delete(s.id);
+    if (voice) renderRecordings();
+  }
+}
+
+/** Delete a recording that failed, from the voice's page. */
+async function removeRecording(s) {
+  try {
+    await api(`/api/sources/${s.id}`, { method: "DELETE" });
+    await refreshLists();
+    await refreshVoice();
+  } catch (err) {
+    setStatus(err.message, true);
+  }
+}
+
+/** What can be done about a recording that failed: try it again, or remove it. */
+function failedActions(s) {
+  const busy = retrying.has(s.id);
+  // A small button that does this, off while a retry is starting.
+  const action = (textContent, onclick, title = "") =>
+    el("button", {
+      type: "button",
+      className: "btn small",
+      disabled: busy,
+      textContent,
+      onclick,
+      title,
+    });
+  return el(
+    "span",
+    { className: "rec-actions" },
+    s.can_retry ? action("Try again", () => retryRecording(s, false)) : null,
+    s.can_retry && s.download_failed
+      ? action(
+          "Update downloader and try again",
+          () => retryRecording(s, true),
+          "Video sites change often, and an outdated downloader (yt-dlp) stops working.",
+        )
+      : null,
+    action("Remove", () => removeRecording(s)),
+  );
+}
+
+/** Where a recording of the voice stands: its lines, what went wrong, or how far it has got. */
+function recordingNote(s) {
+  if (s.status === "failed") return s.error || "didn't work";
+  if (s.status !== "ready") return `${stepText(s)}…`;
+  const added = voice.lines.filter((l) => l.source === s.id).length;
+  const speakers = s.speakers?.length > 1 ? ` · ${s.speakers.length} speakers` : "";
+  return `${s.count} lines found · ${added} added${speakers}`;
+}
+
+/** Bring the notes in the list of recordings up to date, leaving its buttons as they are. */
+function renderRecordingNotes() {
+  document.querySelectorAll("#recordings .recording small").forEach((note, i) => {
+    note.textContent = recordingNote(voice.recordings[i]);
+  });
 }
 
 /** The voice's recordings: how far each has got, and a button to pick lines from it. */
@@ -1606,14 +1853,6 @@ function renderRecordings() {
       const open = el("button", { type: "button", className: "btn", textContent: "Pick lines" });
       open.disabled = s.status !== "ready";
       open.onclick = () => openSource(s);
-      const added = voice.lines.filter((l) => l.source === s.id).length;
-      const speakers = s.speakers?.length > 1 ? ` · ${s.speakers.length} speakers` : "";
-      const note =
-        s.status === "ready"
-          ? `${s.count} lines found · ${added} added${speakers}`
-          : s.status === "failed"
-            ? s.error || "didn't work"
-            : `${stepText(s)}…`;
       let source;
       if (s.link) source = videoLink(s);
       else if (s.status === "ready") {
@@ -1631,10 +1870,13 @@ function renderRecordings() {
           "span",
           { className: "rec-text" },
           el("span", { className: "name", textContent: s.name || "New video" }),
-          el("small", { className: s.status === "failed" ? "error" : "", textContent: note }),
+          el("small", {
+            className: s.status === "failed" ? "error" : "",
+            textContent: recordingNote(s),
+          }),
           source,
         ),
-        open,
+        s.status === "failed" ? failedActions(s) : open,
       );
     }),
   );
@@ -1643,13 +1885,16 @@ function renderRecordings() {
 // Rename the open voice: to `to` when it is a name, else to what the person types.
 // (As a click handler it is handed the click event, which isn't a name.)
 async function renameVoice(to = null) {
-  const name = (typeof to === "string" ? to : prompt("Rename this voice:", voice.name))?.trim();
-  if (!name || name === voice.name) return;
+  const { id } = voice;
+  const typed = async () => ask({ title: "Rename this voice", value: voice.name, yes: "Rename" });
+  const name = (typeof to === "string" ? to : await typed())?.trim();
+  if (!name || name === voiceOf(id)?.name) return;
   try {
-    const card = await send(`/api/voices/${voice.id}`, "PATCH", { name });
-    voice.name = card.name;
-    voices = voices.map((v) => (v.id === voice.id ? { ...v, name: card.name } : v));
+    const card = await send(`/api/voices/${id}`, "PATCH", { name });
+    voices = voices.map((v) => (v.id === id ? { ...v, name: card.name } : v));
     renderSidebar();
+    if (voice?.id !== id) return; // another page was opened meanwhile
+    voice.name = card.name;
     renderVoice();
   } catch (err) {
     setStatus(err.message, true);
@@ -1658,9 +1903,16 @@ async function renameVoice(to = null) {
 
 /** Delete the open voice, once confirmed, with everything in it. */
 async function deleteVoice() {
-  if (!confirm(`Delete "${voice.name}" with all its lines, takes and recordings?`)) return;
+  const { id, name } = voice;
+  const sure = await ask({
+    title: `Delete “${name}”?`,
+    text: "Its lines, takes and recordings are deleted too. This can't be undone.",
+    yes: "Delete",
+    danger: true,
+  });
+  if (!sure) return;
   try {
-    await api(`/api/voices/${voice.id}`, { method: "DELETE" });
+    await api(`/api/voices/${id}`, { method: "DELETE" });
     await refreshLists();
     await goHome();
   } catch (err) {
@@ -1756,14 +2008,20 @@ function mediaDuration(file) {
 // A file for the open voice: a short one opens to be trimmed to the line; a
 // long one is uploaded and split into lines on the server.
 async function addFile(file) {
+  if (session || opening || measuring) {
+    return setStatus("Finish the recording under way first, then add the file.", true);
+  }
+  const { id } = voice;
+  const at = page;
   const name = file.name.replace(/\.[^.]+$/, "").slice(0, 80);
   const seconds = await mediaDuration(file);
+  if (!undisturbed(at)) return;
   // Without a duration, a file over 20 MB counts as long.
   const long = seconds == null ? file.size > 20e6 : seconds > LONG_SECONDS;
-  if (!long) return openTrim(file, { name, back: "voice", extra: { voice: voice.id } });
-  setStatus(`Uploading ${file.name}…`);
+  if (!long) return openTrim(file, { name, back: "voice", extra: { voice: id } });
+  setBusy(`Uploading ${file.name}…`);
   try {
-    const params = new URLSearchParams({ name, filename: file.name, voice: voice.id });
+    const params = new URLSearchParams({ name, filename: file.name, voice: id });
     const meta = await api(`/api/sources?${params}`, { method: "POST", body: file });
     sources.push(meta);
     setStatus(
@@ -1796,9 +2054,11 @@ async function addLink(event) {
 }
 
 // Add a clip as a new line, with `extra` saying whose it is and where it came
-// from, then open it.
+// from, then open it, unless something else was started meanwhile: separating the
+// voice takes seconds. If the server fails, the clip is offered to be sent again.
 async function createTarget(samples, name, extra = {}) {
-  setStatus("Adding the line: separating the voice from any music, which can take a little while…");
+  const at = page;
+  setBusy("Adding the line: separating the voice from any music, which can take a little while…");
   const params = new URLSearchParams({ name: name || "Clip" });
   for (const key of ["voice", "source", "line_start"]) {
     if (extra[key] != null) params.set(key, extra[key]);
@@ -1806,10 +2066,12 @@ async function createTarget(samples, name, extra = {}) {
   try {
     const target = await postWav(`/api/targets?${params}`, encodeWav(samples));
     await refreshLists();
-    setStatus("");
-    await openLine(target);
+    if (undisturbed(at)) return await openLine(target);
+    await refreshVoice();
+    // A take being recorded keeps the strip for itself.
+    if (!session) setStatus(`Added “${lineText(target)}” to its voice.`);
   } catch (err) {
-    setStatus(err.message, true);
+    setFailed(err, () => createTarget(samples, name, extra));
   }
 }
 
@@ -1963,15 +2225,10 @@ const practised = (line, rec = source) =>
       t.source === rec.id && t.line_start != null && Math.abs(t.line_start - line.start) < 0.05,
   );
 
-let linePlayer = null; // { audio, button }: a clip playing on a recording's page
-
 /** A row for one of the recording's lines: play it, its tags, and Add or Open. */
 function lineItem(line) {
   // 1. Play it.
-  const play = el("button", { type: "button", className: "play", textContent: "▶" });
-  play.setAttribute("aria-label", "Play this line");
-  play.onclick = () =>
-    playUrl(`/api/sources/${source.id}/audio?start=${line.start}&end=${line.end}`, play, "line");
+  const play = playButton(`/api/sources/${source.id}/audio?start=${line.start}&end=${line.end}`);
   // 2. Its words, tagged with its speaker, its flags, and whether it is added.
   const text = el("span", { className: "text", textContent: line.text });
   if (source.speakers?.length > 1 && line.speaker != null) {
@@ -2022,7 +2279,7 @@ function lineItem(line) {
 async function practiseLine(line, rec = source) {
   const start = Math.max(0, line.start - CONTEXT_SECONDS);
   const end = Math.min(rec.duration, line.end + CONTEXT_SECONDS);
-  setStatus("Opening the line…");
+  setBusy("Opening the line…");
   try {
     const res = await fetch(`/api/sources/${rec.id}/audio?start=${start}&end=${end}`);
     if (!res.ok) throw new Error(await problem(res));
@@ -2040,10 +2297,16 @@ async function practiseLine(line, rec = source) {
 
 /** Delete the open recording, once confirmed; the lines added from it stay. */
 async function deleteSource() {
-  if (!confirm(`Delete the recording "${source.name}"? Lines you've already added stay.`)) return;
-  const owner = source.voice_id;
+  const { id, name, voice_id: owner } = source;
+  const sure = await ask({
+    title: `Delete the recording “${name || "New video"}”?`,
+    text: "Lines you've already added stay.",
+    yes: "Delete",
+    danger: true,
+  });
+  if (!sure) return;
   try {
-    await api(`/api/sources/${source.id}`, { method: "DELETE" });
+    await api(`/api/sources/${id}`, { method: "DELETE" });
     await refreshLists();
     if (owner && voiceOf(owner)) await openVoice(owner);
     else await goHome();
@@ -2168,7 +2431,10 @@ function closeTrim() {
   trimming = null;
   if (back === "source" && source) show("source");
   else if (back === "practice" && current) show("practice");
-  else if (voice) show("voice");
+  else if (voice) {
+    show("voice");
+    refreshVoice(); // a recording may have finished meanwhile
+  }
   else show(voices.length ? "home" : "empty");
 }
 
@@ -2190,6 +2456,19 @@ const chosenFocus = () => (current && stored.get(`echo.focus.${current.id}`)) ||
 const currentFocus = () => chosenFocus() || shown?.coach?.focus || null;
 // Whether the open line is the one a voice check is on.
 const inCheck = () => Boolean(check && current && check.lines[check.index]?.id === current.id);
+
+/**
+ * The open line's guide (`profile`), loaded the first time it is needed. Null, and nothing
+ * kept, if another line was opened while it loaded: each line has its own pitch and words.
+ */
+async function loadProfile() {
+  if (profile || !current) return profile;
+  const { id } = current;
+  const guide = await api(`/api/targets/${id}/profile`);
+  if (current?.id !== id) return null;
+  profile ??= guide;
+  return profile;
+}
 
 /** Open a line's page; `keepCheck` carries a voice check under way onto it. */
 async function openLine(target, { keepCheck = false } = {}) {
@@ -2219,12 +2498,8 @@ async function openLine(target, { keepCheck = false } = {}) {
 
   // 2. Its guide and takes, then the last take, unless another page was opened meanwhile.
   try {
-    const [guide, list] = await Promise.all([
-      api(`/api/targets/${target.id}/profile`),
-      api(`/api/targets/${target.id}/takes`),
-    ]);
+    const [, list] = await Promise.all([loadProfile(), api(`/api/targets/${target.id}/takes`)]);
     if (current?.id !== target.id) return;
-    profile = guide;
     takes = list;
     renderNote();
     renderPitchWarning();
@@ -2305,10 +2580,16 @@ async function saveLine(event) {
 
 /** Delete the open line, once confirmed, with its takes. */
 async function deleteTarget() {
-  if (!confirm("Delete this line and all its takes?")) return;
-  const owner = current.voice_id;
+  const { id, voice_id: owner } = current;
+  const sure = await ask({
+    title: "Delete this line?",
+    text: `“${lineText(current)}” and all its takes are deleted. This can't be undone.`,
+    yes: "Delete",
+    danger: true,
+  });
+  if (!sure) return;
   try {
-    await api(`/api/targets/${current.id}`, { method: "DELETE" });
+    await api(`/api/targets/${id}`, { method: "DELETE" });
     await refreshLists();
     if (owner && voiceOf(owner)) await openVoice(owner);
     else await goHome();
@@ -2350,10 +2631,13 @@ function updatePlayButtons() {
   }
 }
 
-/** Stop the target and the take, and take the playhead off the guide. */
+let minePlayer = null; // the Audio playing your last attempt in the trainer
+
+/** Stop the target, the take and your last attempt, and take the playhead off the guide. */
 function stopPlayback() {
   if (playing) playing.cancelled = true;
   playing = null;
+  minePlayer?.pause();
   for (const id of ["#target-audio", "#take-audio"]) $(id).pause();
   playhead = null;
   updatePlayButtons();
@@ -2481,11 +2765,13 @@ function playTone(hz, hold, end, stop) {
 
 // A soft tone on the target's typical pitch, to hum along to.
 async function playNote() {
-  if (!profile && current) {
+  const at = page;
+  if (!profile) {
     try {
-      profile = await api(`/api/targets/${current.id}/profile`); // clicked before the guide arrived
+      await loadProfile(); // clicked before the guide arrived
       renderNote();
     } catch {}
+    if (page !== at) return;
   }
   const hz = profile?.median_f0;
   if (!hz) return;
@@ -2507,11 +2793,11 @@ function renderNote() {
 async function speakAlong() {
   if (session) return;
   await startRecording("warmup");
-  if (!session) return;
-  session.along = true;
+  const mine = session;
+  if (!mine) return;
   await play("target");
   await wait(300);
-  if (session?.along) await stopRecording();
+  if (session === mine) await stopRecording(); // not one started since
 }
 
 // Pick and play the word furthest off: the coach's first word, else the
@@ -3238,7 +3524,8 @@ function modeScore(r, part) {
 const passedWord = (tries, part) =>
   tries.length >= IN_A_ROW &&
   tries.slice(-IN_A_ROW).every((r) => (modeScore(r, part) ?? 0) >= PASS);
-let drillRec = null; // { recorder, timer, free, index }: the trainer has the microphone open
+// { recorder, timer, free, index, started } while the trainer has the microphone open.
+let drillRec = null;
 
 /** Open the trainer on a part, or the coach's drill for a part that isn't trained by word. */
 async function openTrainer(part) {
@@ -3257,7 +3544,11 @@ async function openTrainer(part) {
     return;
   }
 
-  // 2. The words in order, furthest off first on the last take; words with no
+  // 2. The microphone is the trainer's now: a warm-up ends. A take under way isn't cut short.
+  if (session?.kind === "warmup") stopRecording({ discard: true });
+  else if (session) return setStatus("Finish the take first.", true);
+
+  // 3. The words in order, furthest off first on the last take; words with no
   //    measure last. Attempts are kept when switching between modes.
   const words = profile?.words ?? [];
   const scored = shown ? takeUnits(shown) : [];
@@ -3277,11 +3568,13 @@ async function openTrainer(part) {
   show("train");
   renderTrainer();
 
-  // 3. Attempts from earlier sessions: carry on where you left off.
+  // 4. Attempts from earlier sessions: carry on where you left off.
   if (!Object.keys(training.attempts).length) {
+    const { attempts } = training;
     try {
       const saved = await api(`/api/targets/${current.id}/drills`);
-      if (!training) return;
+      // Not if the trainer was left, or an attempt made meanwhile is among them.
+      if (training?.attempts !== attempts || Object.keys(attempts).length) return;
       for (const r of saved) {
         // By position, not number: the line's units may have been regrouped since.
         const unit = (profile?.words ?? []).findIndex(
@@ -3754,6 +4047,7 @@ async function startDrill(free) {
     await openDrill(free, index, word, at);
   } finally {
     opening = null;
+    renderControls();
   }
 }
 
@@ -3818,7 +4112,13 @@ async function openDrill(free, index, word, at) {
 
   // 3. Under way: stops after 6 s (a word, not a line), or 45 s just looking.
   drillLive = mine;
-  drillRec = { recorder, free, index, timer: setTimeout(stopDrill, (free ? 45 : 6) * 1000) };
+  drillRec = {
+    recorder,
+    free,
+    index,
+    started: performance.now(),
+    timer: setTimeout(stopDrill, (free ? 45 : 6) * 1000),
+  };
   renderTrainer();
   renderMic();
   setTimeout(() => {
@@ -3842,7 +4142,7 @@ async function openDrill(free, index, word, at) {
 /** Stop the trainer's microphone; a scored attempt is sent to be measured. */
 async function stopDrill() {
   if (!drillRec) return;
-  const { recorder, timer, free, index } = drillRec;
+  const { recorder, timer, free, index, started } = drillRec;
   drillRec = null;
   drillLive = null;
   clearTimeout(timer);
@@ -3850,24 +4150,23 @@ async function stopDrill() {
   if (training) renderTrainer();
   const line = current?.id;
   const trained = training;
-  if (free || !training) {
-    await recorder.stop(); // just looking: nothing to score or keep
+  if (free || !training || performance.now() - started < BRIEF_MS) {
+    await recorder.stop(); // just looking, or stopped at once: nothing to score or keep
     return;
   }
   measuring = true;
-  setStatus("Measuring…");
+  setBusy("Measuring…");
   try {
     const blob = await recorder.stop();
     const result = await postWav(`/api/targets/${line}/drill?word=${index}`, await toWav(blob));
-    if (training === trained) {
-      (training.attempts[index] ??= []).push(result);
-      setStatus("");
-      renderTrainer();
-    }
+    (trained.attempts[index] ??= []).push(result); // kept when the mode was switched meanwhile
+    clearStatus("Measuring…");
+    if (training?.attempts === trained.attempts) renderTrainer();
   } catch (err) {
     setStatus(err.message, true);
   } finally {
     measuring = false;
+    renderControls();
   }
 }
 
@@ -3876,13 +4175,11 @@ const toggleDrill = () => (drillRec ? stopDrill() : startDrill(false));
 // "Try it live": start looking, or stop the microphone.
 const toggleTryLive = () => (drillRec ? stopDrill() : startDrill(true));
 
-let minePlayer = null; // the Audio playing your last attempt
-
 // Your last attempt at the word, to hear against the target's.
 function playMine() {
   const last = (training.attempts[training.order[training.at]] ?? []).at(-1);
   if (!last?.id) return;
-  minePlayer?.pause();
+  stopPlayback();
   minePlayer = new Audio(`/api/targets/${current.id}/drills/${last.id}/audio`);
   minePlayer.play().catch(() => {});
 }
@@ -3913,9 +4210,12 @@ function leaveTrainer() {
 // --- RECORDING TAKES ---
 // A take, a warm-up, or a clip to add as a line.
 
+const BRIEF_MS = 300; // a recording stopped sooner than this was started by mistake
+
 /** Start recording a "take", a "warmup" or a "target" (a clip), if nothing else is starting. */
 async function startRecording(kind) {
   if (session || drillRec || opening || measuring) return;
+  if (kind === "target" ? !voice : !current) return; // the page it is for is still opening
   opening = kind;
   renderControls();
   try {
@@ -3934,11 +4234,12 @@ async function openRecording(kind, at) {
   await stopMicTest();
   const recorder = new Recorder();
   const withLive = kind !== "target";
-  if (withLive && !profile && current) {
+  if (withLive && !profile) {
     try {
-      profile = await api(`/api/targets/${current.id}/profile`); // the live readout needs its pitch
+      await loadProfile(); // the live readout needs its pitch
     } catch {}
   }
+  if (page !== at) return; // the page was left meanwhile
   if (withLive) startLive();
   // A take ends when the line has been said: the quiet that ends it is a little
   // longer than the longest pause between the line's own words. Warming up and
@@ -3960,8 +4261,7 @@ async function openRecording(kind, at) {
       withLive ? onLivePitch : null,
       () => {
         if (session?.recorder !== recorder) return;
-        mic.note = "The microphone stopped while recording: unplugged, or switched off.";
-        stopRecording();
+        lostMic();
       },
     );
   } catch (err) {
@@ -3984,20 +4284,26 @@ async function openRecording(kind, at) {
   const timer = setInterval(() => {
     const seconds = (performance.now() - started) / 1000;
     const dead = seconds > 1.5 && recorder.silent;
-    setStatus(
-      dead
-        ? `${label}… ${seconds.toFixed(0)} s. ${noSound()}`
-        : `${label}… ${seconds.toFixed(0)} s${until}`,
-      dead,
-    );
+    if (dead) setStatus(`${label}… ${seconds.toFixed(0)} s. ${noSound()}`, true);
+    else setBusy(`${label}… ${seconds.toFixed(0)} s${until}`);
     if (seconds >= limit) stopRecording();
   }, 250);
   // What it is for, as it was when it started: the take is scored against this
   // line and a clip goes to this voice, whatever is open when it stops.
-  session = { kind, recorder, timer, target: current?.id, owner: voice?.id };
-  setStatus(`${label}…${until}`);
+  session = { kind, recorder, timer, started, target: current?.id, owner: voice?.id };
+  setBusy(`${label}…${until}`);
   renderControls();
   renderMic();
+}
+
+/** The microphone went away while recording. What it heard is used, except in a voice check,
+ * where a line gets one take and half a one would be unfair. */
+async function lostMic() {
+  const what = "The microphone stopped while recording: unplugged, or switched off.";
+  mic.note = what;
+  if (session.kind !== "take" || !inCheck()) return stopRecording();
+  await stopRecording({ discard: true });
+  setStatus(`${what} That take doesn't count: record the line again.`, true);
 }
 
 // Stop recording: a take is scored, a clip opens to be trimmed, a warm-up just
@@ -4005,15 +4311,16 @@ async function openRecording(kind, at) {
 async function stopRecording({ discard = false } = {}) {
   // 1. Stop the timer and the live guide.
   if (!session) return;
-  const { kind, recorder, timer, target, owner } = session;
+  const { kind, recorder, timer, started, target, owner } = session;
+  const brief = kind !== "warmup" && performance.now() - started < BRIEF_MS;
   session = null;
   clearInterval(timer);
   stopLive();
   $("#level").style.width = "0";
-  if (discard) {
+  if (discard || brief) {
+    setStatus(discard ? "" : "That stopped as soon as it started, so nothing was kept.");
     await recorder.stop();
     renderControls();
-    if (kind !== "warmup") setStatus("");
     return;
   }
 
@@ -4022,13 +4329,28 @@ async function stopRecording({ discard = false } = {}) {
   renderControls();
   try {
     const blob = await recorder.stop();
-    if (kind === "take") await submitTake(blob, target);
+    if (kind === "take") await submitTake(await toWav(blob), target);
     else if (kind === "target") {
       await openTrim(blob, { name: "Recorded clip", back: "voice", extra: { voice: owner } });
     } else {
       markStep("note");
       setStatus("Warm-up done. Your pitch stays on the guide until the next take.");
     }
+  } catch (err) {
+    setStatus(err.message, true); // what was recorded doesn't read
+  } finally {
+    measuring = false;
+    renderControls();
+  }
+}
+
+/** Send a take again that the server failed on; it is as it was recorded. */
+async function resubmitTake(wav, line) {
+  if (measuring || session) return;
+  measuring = true;
+  renderControls();
+  try {
+    await submitTake(wav, line);
   } finally {
     measuring = false;
     renderControls();
@@ -4158,15 +4480,15 @@ function onLivePitch(f0, frame, rate) {
   drawGuide();
 }
 
-// Send a take to be scored and put it on screen. `line`: the line the take was
-// recorded on.
-async function submitTake(blob, line) {
-  setStatus("Scoring…");
+// Send a take, as WAV, to be scored and put it on screen. `line`: the line the take
+// was recorded on. If the server fails, the take is offered to be sent again.
+async function submitTake(wav, line) {
+  setBusy("Scoring…");
   try {
     // 1. Score it, with the part picked by hand if there is one.
     const focus = chosenFocus();
     const path = `/api/targets/${line}/takes${focus ? `?focus=${focus}` : ""}`;
-    const take = await postWav(path, await toWav(blob));
+    const take = await postWav(path, wav);
     if (current?.id !== line) return setStatus("The take was scored and kept with its line.");
 
     // 2. Add it to the line's takes, and the line's summary.
@@ -4196,10 +4518,10 @@ async function submitTake(blob, line) {
     if (inCheck()) {
       check.results[check.index] = { target: current.id, take: take.id, overall: take.overall };
     }
-    setStatus("");
+    clearStatus("Scoring…");
     setShown(take);
   } catch (err) {
-    setStatus(err.message, true);
+    setFailed(err, () => resubmitTake(wav, line));
   }
 }
 
@@ -4420,34 +4742,45 @@ function renderCheckBanner() {
 
 /** On to the check's next line, or, after the last, the voice score. */
 async function checkNext() {
-  if (!check) return;
+  if (!check || check.saving) return;
   if (check.index + 1 < check.lines.length) {
     check.index += 1;
     await openLine(check.lines[check.index], { keepCheck: true });
     return;
   }
   const { voiceId, results } = check;
-  setStatus("Working out your voice score…");
+  const mine = check;
+  const at = page;
+  mine.saving = true; // a second click would save the check twice
+  $("#check-next").disabled = true;
+  setBusy("Working out your voice score…");
   try {
     const result = await send(`/api/voices/${voiceId}/checks`, "POST", {
       takes: results.map(({ target, take }) => ({ target, take })),
     });
-    check = null;
     await refreshLists();
-    setStatus("");
+    if (page !== at) return clearStatus("Working out your voice score…"); // it is saved
+    check = null;
     await openCheck(voiceId, result.id);
   } catch (err) {
+    mine.saving = false;
     setStatus(err.message, true);
+  } finally {
+    $("#check-next").disabled = false;
   }
 }
 
+/** Asks whether to stop the voice check. */
+const askToStopCheck = () =>
+  ask({
+    title: "Stop the voice check?",
+    text: "The takes you've made stay on their lines, but no voice score is saved.",
+    yes: "Stop the check",
+  });
+
 /** Stop the voice check, once confirmed, and go back to the voice. */
 async function stopCheck() {
-  const sure = confirm(
-    "Stop the voice check? " +
-      "The takes you've made stay on their lines, but no voice score is saved.",
-  );
-  if (!sure) return;
+  if (!(await askToStopCheck())) return;
   const voiceId = check?.voiceId;
   check = null;
   if (voiceId) await openVoice(voiceId);
@@ -4456,12 +4789,15 @@ async function stopCheck() {
 /** Open a voice check's result. */
 async function openCheck(voiceId, checkId) {
   leave();
+  const at = page;
   let result;
   try {
-    [voice, result] = await Promise.all([
+    const both = await Promise.all([
       api(`/api/voices/${voiceId}`),
       api(`/api/voices/${voiceId}/checks/${checkId}`),
     ]);
+    if (page !== at) return; // another page was opened meanwhile
+    [voice, result] = both;
   } catch (err) {
     setStatus(err.message, true);
     return;
@@ -4648,7 +4984,7 @@ async function poll() {
 // before all of them are set.
 
 // The sidebar and home.
-$("#home-link").onclick = goHome;
+$("#home-link").onclick = async () => (await mayLeave()) && goHome();
 $("#new-voice").onclick = () => toggleNewVoice(true);
 $("#new-voice-cancel").onclick = () => toggleNewVoice(false);
 // One box for a name or a link: in the sidebar, on the first screen, on home.
@@ -4661,6 +4997,7 @@ for (const [form, input] of [
     e.preventDefault();
     const text = $(input).value.trim();
     if (!text) return $(input).focus();
+    if (!(await mayLeave())) return;
     $(input).value = "";
     toggleNewVoice(false);
     await startVoice(text);
@@ -4675,12 +5012,33 @@ for (const b of document.querySelectorAll("#voice-tabs button")) {
 $("#autopick").onclick = autoPick;
 $("#delete-voice").onclick = deleteVoice;
 $("#new-record").onclick = () => toggleRecording("target");
+$("#upload").onclick = () => $("#new-file").click();
 $("#new-file").onchange = async (e) => {
   const [file] = e.target.files;
   e.target.value = "";
   if (file) await addFile(file);
 };
 $("#link-form").onsubmit = addLink;
+// A file dropped on a voice's page is added to it. Anywhere else the drop is taken and
+// explained: left to the browser, it would open the file in place of Echo.
+document.addEventListener("dragover", (e) => {
+  if (!e.dataTransfer?.types.includes("Files")) return;
+  e.preventDefault();
+  const here = voice && !$("#voice").hidden;
+  e.dataTransfer.dropEffect = here ? "copy" : "none";
+  $("main").classList.toggle("dropping", Boolean(here));
+});
+document.addEventListener("dragleave", (e) => {
+  if (!e.relatedTarget) $("main").classList.remove("dropping");
+});
+document.addEventListener("drop", (e) => {
+  const [file] = e.dataTransfer?.files ?? [];
+  if (!file) return;
+  e.preventDefault();
+  $("main").classList.remove("dropping");
+  if (voice && !$("#voice").hidden) addFile(file);
+  else setStatus("Open a voice first, then drop the file on its page.", true);
+});
 
 // A recording's page, and trimming a clip.
 $("#line-search").oninput = renderLines;
@@ -4725,6 +5083,8 @@ $("#train-back").onclick = leaveTrainer;
 $("#mic-select").onchange = (e) => chooseMic(e.target.value);
 $("#mic-test").onclick = testMic;
 $("#mic-off").onclick = closeMic;
+// The app's window opens Windows' settings (packaging/windows/Echo.cs).
+$("#mic-settings").onclick = () => window.chrome?.webview?.postMessage("microphone-settings");
 $("#auto-stop").onchange = (e) => {
   stored.set("echo.autostop", e.target.checked ? "on" : "off");
   renderAutoStop();
@@ -4732,14 +5092,26 @@ $("#auto-stop").onchange = (e) => {
 renderAutoStop();
 navigator.mediaDevices?.addEventListener?.("devicechange", listMics);
 api("/api/config")
-  .then((config) => ($("#version").textContent = `Echo ${config.version}`))
+  .then((config) => {
+    desktop = Boolean(config.desktop);
+    $("#version").textContent = `Echo ${config.version}`;
+    renderMic();
+  })
   .catch(() => {});
 window.addEventListener("pagehide", () => mic.stream?.getTracks().forEach((t) => t.stop()));
 listMics();
 
+// A button or box clicked with the mouse lets go of the keyboard, so Space then records a
+// take instead of pressing it again: play the target, press Space, speak. One reached with
+// Tab keeps it. (A click made with a key has detail 0.)
+document.addEventListener("click", (e) => {
+  if (e.detail > 0) e.target.closest("main button, #auto-stop, .in-check input")?.blur();
+});
+
 // Space records a take, unless the keyboard is busy with a field or button.
 document.addEventListener("keydown", (e) => {
   if (e.code !== "Space" || e.repeat || e.ctrlKey || e.metaKey || e.altKey) return;
+  if ($("#ask").open) return;
   const active = document.activeElement;
   if (
     active &&
@@ -4771,10 +5143,35 @@ window.addEventListener("resize", () => {
 // Colours come from CSS, so redraw when the theme flips.
 window.matchMedia("(prefers-color-scheme: dark)").addEventListener?.("change", () => drawGuide());
 
+/** Redraw the canvases when the window moves to a screen with another scaling, which changes
+ * no size on the page. The query names the scaling now, so it is made anew each time. */
+function watchScaling() {
+  const now = window.matchMedia(`(resolution: ${window.devicePixelRatio}dppx)`);
+  now.addEventListener(
+    "change",
+    () => {
+      drawGuide();
+      renderTrim();
+      watchScaling();
+    },
+    { once: true },
+  );
+}
+watchScaling();
+
 // --- STARTUP ---
 
+// The server may still be starting, or be busy: keep asking rather than show no voices.
+while (!listed) {
+  try {
+    await refreshLists();
+  } catch (err) {
+    setStatus(`${err.message} Trying again…`, true);
+    await wait(1000);
+  }
+}
 try {
-  await refreshLists();
+  setStatus("");
   // Back to the page that was open last; home the first time.
   const [kind, id] = (stored.get("echo.view") || "").split(":");
   const line = kind === "line" && targets.find((t) => t.id === id);
