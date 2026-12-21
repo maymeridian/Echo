@@ -2,6 +2,101 @@
 
 This file lists the changes in each release of Echo, newest first.
 
+## 1.2.0 (2026-12-21)
+
+Echo is now a Windows app: one file installs it, and it opens in a window of
+its own instead of a browser. An audit of the whole code and a review of the
+interface preceded this release, and the faults they found are fixed. The
+scoring is unchanged: on the same recordings the previous and the new code
+give identical results, and saved scores are kept.
+
+### Windows app
+
+- `Echo-1.2.0-setup.exe` installs Echo for the current user, without
+  administrator rights, and adds it to the Start menu. It replaces the
+  download of 1.1.2, which opened in a browser from `Start Echo.bat`. The app
+  uses the same folder, `%LOCALAPPDATA%\Echo\data`, so voices made with 1.1.2
+  are found.
+- The three models are part of the app, which therefore needs an internet
+  connection only to download a video from a link. The copies that 1.1.2
+  downloaded are no longer used and can be deleted: `%USERPROFILE%\.cache\echo`,
+  and `models--Systran--faster-whisper-base.en` in
+  `%USERPROFILE%\.cache\huggingface\hub`.
+- Starting Echo a second time brings its window to the front. Closing the
+  window stops everything Echo runs, and a recording being processed then
+  continues at the next start.
+- The app does not ask for permission to use the microphone. If Windows
+  blocks it, Echo opens the settings page on which it can be allowed.
+- Removing Echo asks whether to delete the voices and takes, and keeps them
+  unless told to.
+- `packaging/windows/build.py` builds the app and its installer from a
+  release's tag. `packaging/windows/Echo.cs` is the window, and
+  `echo_voice.desktop` is the server behind it.
+
+### Links and recordings
+
+- A recording that failed can be tried again or removed from the voice's
+  page. If its download failed, Echo can also update yt-dlp and try again,
+  which previously took a batch file and a restart.
+- A link to a channel is refused within about a second. Previously, Echo first
+  read the list of all the channel's videos.
+- At most two recordings are processed at once, and others wait. Previously,
+  all of them ran at once, and each held its audio and models in memory.
+- A long recording is transcribed in pieces of up to 20 minutes, cut where it
+  is quiet. Two hours of continuous speech now need at most 1.8 GB of memory,
+  instead of 7.3 GB.
+- A clip without a voice in it is refused. Previously, what vocal separation
+  left of the music was turned up and became the line.
+- A file can be dropped on a voice's page to add it.
+- Closing Echo three times while a recording was processed marked the
+  recording as failed. An interrupted run no longer counts as an attempt.
+
+### Saved data
+
+- A single damaged file could keep Echo from starting. It is now left out,
+  and a voice whose own file is damaged keeps its lines as "Recovered voice".
+- A file reaches the disk before it replaces the previous version, so that a
+  power cut cannot leave an empty one.
+- A voice, line or recording is deleted whole or not at all. Previously, a
+  file still open in another program left the rest of it half deleted.
+- Lines, recordings and voice checks added to a link's voice before it joined
+  its channel's existing voice now move with it. Previously, they disappeared
+  from the page.
+- Two recordings that finished together for one voice could add the same line
+  twice; each line is now added once.
+
+### Practising
+
+- Adding a clip to a voice while a take was being recorded on another page
+  discarded the take. The take now continues, and the clip is added quietly.
+- A take or clip that the server fails on can be sent again; previously it
+  was lost.
+- Leaving the trainer while an attempt was measured left **Record** without
+  effect until the page was reloaded.
+- A line opened while the previous one was loading could show the previous
+  line's guide.
+- A double click on the last step saved a voice check twice.
+- In a voice check, a take cut short by the microphone going away no longer
+  counts, and the line can be recorded again.
+- **Space** pressed the button clicked last instead of starting a take.
+
+### Interface
+
+- Questions, such as a voice's name or whether to delete it, appear in Echo's
+  own dialog, on the page.
+- Messages stay in view at the top of the page when it is scrolled, and those
+  that need no action disappear after 10 s.
+- Text on buttons and small text in the accent colour now have a contrast
+  ratio of at least 4.6:1; the lowest was 2.6:1.
+- The page is centred in wide windows, and **Record a take** stays in view in
+  small ones.
+- The microphone list's first entry is called **System default**.
+
+### Speed
+
+- With 10 voices of 40 lines and 3 recordings each, the list of voices loads
+  in 0.56 s instead of 8.42 s, and a voice's page in 0.54 s instead of 1.91 s.
+
 ## 1.1.2 (2026-12-09)
 
 A new installation of Echo starts again: 1.1.1 refused the speaker model that

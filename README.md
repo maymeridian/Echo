@@ -1,11 +1,12 @@
 # Echo
 
-Echo is a local web application for practising voice impressions. It scores a
-recording of the user saying a line (a *take*) against a recording of the
-person being imitated (the *target*) on a scale from 0 to 100, in six parts,
-and names the part that would raise the score most. On the calibration set, a
-speaker's own retake scores higher than a same-sex stranger in 96.4% of pairs.
-All processing runs on the local computer; no recording leaves it.
+Echo is a Windows app for practising voice impressions. It scores a recording
+of the user saying a line (a *take*) against a recording of the person being
+imitated (the *target*) on a scale from 0 to 100, in six parts, and names the
+part that would raise the score most. On the calibration set, a speaker's own
+retake scores higher than a same-sex stranger in 96.4% of pairs. All
+processing runs on the local computer; no recording leaves it. Installed from
+source, Echo runs as a page in a browser instead.
 
 [Project page](https://maymeridian.dev/projects/echo/) · [User guide](docs/guide.md) · [Method and validation](docs/method.md) · [Changelog](CHANGELOG.md) · MIT licence
 
@@ -33,29 +34,37 @@ over it, the headline score (44) and the six part scores.*
 
 ## Install and run
 
-Echo runs in a browser with microphone access (Chrome, Edge or Firefox).
+### Windows app
 
-### Windows download
+The app requires 64-bit Windows 11, or Windows 10 version 1809 or later.
 
-On 64-bit Windows 10 or 11, the download attached to each
-[release](https://github.com/maymeridian/Echo/releases/latest), from 1.1.2
-on, needs no installation:
+1. Download `Echo-<version>-setup.exe` (about 400 MB) from the
+   [latest release](https://github.com/maymeridian/Echo/releases/latest) and
+   open it. It installs Echo for the current user and needs no administrator
+   rights.
+2. The installer is not signed, so Windows may report an unknown publisher
+   ("Windows protected your PC"). Select **More info**, then **Run anyway**.
+   The release's notes give the installer's SHA-256, with which the download
+   can be checked.
+3. Open **Echo** from the Start menu.
 
-1. Download `Echo-<version>-windows.zip` and extract the whole file to a
-   folder.
-2. Open `Start Echo.bat`. Echo starts in that window and opens in the browser
-   when it is ready; closing the window stops it.
+The app contains Python 3.12, Echo with its libraries, the three models, Deno
+(the JavaScript runtime yt-dlp needs for YouTube links) and the Microsoft C++
+runtime, and occupies about 1.0 GB. It needs an internet connection only to
+download a video from a link. Its window uses the Microsoft Edge WebView2
+Runtime, which is part of Windows 11 and present on most Windows 10 computers;
+if it is missing, Echo offers Microsoft's download.
 
-The download contains Python 3.12, Echo with its libraries, Deno (the
-JavaScript runtime yt-dlp needs for YouTube links) and the Microsoft C++
-runtime. It keeps voices and takes in `%LOCALAPPDATA%\Echo\data`, where a
-later download finds them. `Update yt-dlp.bat` updates the video downloader,
-and `Read me.txt` gives the details.
+Voices and takes are kept in `%LOCALAPPDATA%\Echo\data`. The Windows download
+of 1.1.2 used the same folder, so the app finds the voices made with it.
+Installing a later version replaces the program and keeps this folder.
+Removing Echo (**Settings › Apps › Installed apps**) asks whether to delete it.
 
 ### From source
 
-Installing from source requires Python 3.10 or later. YouTube links also
-require Node, Deno, Bun or QuickJS, which yt-dlp uses.
+Installing from source requires Python 3.10 or later, and a browser with
+microphone access (Chrome, Edge or Firefox). YouTube links also require Node,
+Deno, Bun or QuickJS, which yt-dlp uses.
 
 ```bash
 git clone https://github.com/maymeridian/Echo
@@ -65,18 +74,16 @@ python -m venv .venv
 .venv/bin/echo-voice serve                       # Windows: .\.venv\Scripts\echo-voice serve
 ```
 
-Then open http://127.0.0.1:8000.
+Then open http://127.0.0.1:8000. On first use Echo downloads three models,
+about 230 MB in total. The speaker and vocal-separation models are checked
+against pinned SHA-256 hashes; Whisper is downloaded from Hugging Face.
 
-### First start and network access
+### Network access
 
-On first use Echo downloads three models, about 230 MB in total. The speaker
-and vocal-separation models are checked against pinned SHA-256 hashes; Whisper
-is downloaded from Hugging Face.
-
-The server accepts connections from the local computer only and refuses
-state-changing requests from other websites. `echo-voice serve --host 0.0.0.0`
-makes it reachable from the local network; use this only on a trusted network.
-Echo is developed and tested on Windows 11.
+In both forms, Echo's server accepts connections from the local computer only
+and refuses state-changing requests from other websites. From source,
+`echo-voice serve --host 0.0.0.0` makes it reachable from the local network;
+use this only on a trusted network.
 
 ## Inputs and outputs
 
@@ -85,10 +92,10 @@ Echo is developed and tested on Windows 11.
 | Target voice | A YouTube link, or an audio or video file |
 | Takes | Recordings made in the page from the microphone, up to 30 s each |
 | Result of a take | A headline score and six part scores (0–100), a score for each word, and up to three hints |
-| Storage | `data/` (Windows download: `%LOCALAPPDATA%\Echo\data`): audio as WAV files, results as JSON files |
+| Storage | `%LOCALAPPDATA%\Echo\data` (from source: `data/`): audio as WAV files, results as JSON files |
 
-`echo-voice score target.wav take.wav --json` prints the full result of one
-take as JSON.
+From source, `echo-voice score target.wav take.wav --json` prints the full
+result of one take as JSON.
 
 ## Usage
 
@@ -151,8 +158,11 @@ each.
   answers but have not been compared with listeners' judgements of
   impressions; no public listening test of impressions exists.
 - English only.
+- The Windows app has been tested on Windows 11 only.
 
 ## Command-line interface
+
+An installation from source provides these commands:
 
 ```bash
 echo-voice serve [--host HOST] [--port PORT] [--data DIR]   # run the app
@@ -174,29 +184,32 @@ for every table.
 
 ```bash
 python -m pip install -e ".[dev,e2e]"
-python -m pytest -q          # about 8 minutes; the browser tests need Edge or Chrome
+python -m pytest -q          # about 12 minutes; the browser tests need Edge or Chrome
 ruff check . && ruff format --check .
 ```
 
 The source is in `src/echo_voice/` (the scorer, the server and the page), the
 calibration and validation scripts in `tools/`, the tests in `tests/`, and the
-Windows download's batch files and build script in `packaging/windows/`.
-`python packaging/windows/build.py v<version>` builds the download of a
-release into `build/`; it runs on Windows, and pins Python, Deno and the
-libraries (`packaging/windows/constraints.txt`).
+Windows app's window (`Echo.cs`), installer (`Echo.iss`) and build script in
+`packaging/windows/`. `python packaging/windows/build.py v<version>` builds
+the app of a release, and its installer, into `build/`. It runs on Windows
+with [Inno Setup 6](https://jrsoftware.org/isinfo.php), and pins Python, Deno,
+the models, WebView2's libraries and Echo's libraries
+(`packaging/windows/constraints.txt`).
 
 ## Licence and credits
 
-MIT ([LICENSE](LICENSE)). The models are downloaded on first use under their
-own licences: WeSpeaker ResNet34-LM (speaker embeddings), UVR-MDX-NET Voc_FT
-(vocal separation) and Whisper base.en (speech recognition). The fitted values
+MIT ([LICENSE](LICENSE)). The models have their own licences: WeSpeaker
+ResNet34-LM (speaker embeddings), UVR-MDX-NET Voc_FT (vocal separation) and
+Whisper base.en (speech recognition). The Windows app contains them; an
+installation from source downloads them on first use. The fitted values
 in `src/echo_voice/` come from RAVDESS (CC BY-NC-SA 4.0), VoxSim and VCC2018
 (CC BY 4.0), PTDB-TUG and Hillenbrand et al. (1995); none of their recordings
 are included. The test clips in `tests/data/arctic` are from CMU ARCTIC, a
 corpus of read speech from Carnegie Mellon University (Kominek and Black,
-2004), under the licence in that folder. The Windows download also contains
-Python, Deno, the Microsoft C++ runtime and Echo's libraries, each under its
-own licence; its `THIRD-PARTY-NOTICES.txt` lists them.
+2004), under the licence in that folder. The Windows app also contains Python,
+Deno, Microsoft's WebView2 libraries and C++ runtime, and Echo's libraries,
+each under its own licence; its `THIRD-PARTY-NOTICES.txt` lists them.
 
 ## References
 

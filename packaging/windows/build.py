@@ -1,15 +1,19 @@
 '''
 packaging/windows/build.py
 Author: maymeridian
-Description: Builds Echo's Windows download, a zip that runs without installing anything.
-             - The folder holds the embeddable Python, Echo and the libraries it uses, Deno
-               (the JavaScript runtime yt-dlp needs for YouTube links), the Microsoft C++
-               runtime, pip, Start Echo.bat and Update yt-dlp.bat.
-             - Echo is built from a git ref, so the download of any release can be rebuilt.
-             - Library versions come from constraints.txt; Python and Deno are checked
-               against pinned SHA-256 digests. The C++ runtime is copied from System32, so
-               the script runs on Windows.
-             - The output goes to build/: the folder Echo-<version> and its zip.
+Description: Builds Echo's Windows app and its installer.
+             - The app's folder holds Echo.exe (the window, compiled from Echo.cs with the C#
+               compiler that is part of Windows), WebView2's libraries, the embeddable Python
+               with Echo and the libraries it uses, the three models, Deno (the JavaScript
+               runtime yt-dlp needs for YouTube links) and the Microsoft C++ runtime.
+             - Echo.iss makes the installer from that folder with Inno Setup 6.
+             - Everything comes from a git ref, so the app of any release can be rebuilt;
+               --working-tree builds the files as they are now, to try a change.
+             - Library versions come from constraints.txt; every other download is checked
+               against a pinned SHA-256. The C++ runtime is copied from System32, so the script
+               runs on Windows.
+             - The output goes to build/: the folder Echo-<version> and the installer
+               Echo-<version>-setup.exe.
 '''
 
 from __future__ import annotations
@@ -17,6 +21,7 @@ from __future__ import annotations
 import argparse
 import ctypes
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -26,6 +31,8 @@ import urllib.request
 import zipfile
 from email.parser import Parser
 from pathlib import Path
+
+from icon import write_icon
 
 # --- SETTINGS ---
 
@@ -49,6 +56,40 @@ DENO_URL = (
     "deno-x86_64-pc-windows-msvc.zip"
 )
 DENO_SHA256 = "cba84b26e0df5ae7f74fc66b86a95b866872a86292ebd84fa1e959927edd93bf"
+
+# WebView2's .NET libraries, from Microsoft's NuGet package of 2026-12-07. The runtime they
+# load is the one installed with Edge, which Windows keeps up to date.
+WEBVIEW2_VERSION = "1.0.4402.50"
+WEBVIEW2_URL = f"https://www.nuget.org/api/v2/package/Microsoft.Web.WebView2/{WEBVIEW2_VERSION}"
+WEBVIEW2_SHA256 = "ce932a5fc2e49a050839434eec3d31f8ff0b7cb8e2ffcc79cb541b256f4b1f2b"
+WEBVIEW2_FILES = (
+    "lib/net462/Microsoft.Web.WebView2.Core.dll",
+    "lib/net462/Microsoft.Web.WebView2.WinForms.dll",
+    "runtimes/win-x64/native/WebView2Loader.dll",
+)
+
+# The speech recogniser: faster-whisper's conversion of Whisper base.en, at one commit of its
+# Hugging Face repository. The folder's name is the one line.py looks for.
+WHISPER_FOLDER = "whisper-base.en"
+WHISPER_COMMIT = "3d3d5dee26484f91867d81cb899cfcf72b96be6c"
+WHISPER_URL = f"https://huggingface.co/Systran/faster-whisper-base.en/resolve/{WHISPER_COMMIT}"
+WHISPER_SHA256S = {
+    "config.json": "f3bc3821e9fc76a27bae538e11ae5b677dcdd352b4600429ce7951d398569aeb",
+    "model.bin": "2a166925539a16005f14ff328359f9b9adb9dc4fb631bb3b227526862e93e2ef",
+    "tokenizer.json": "929c5252409436dce1b38a75d1abbcb5e132d170d8e324e4e04ed915fa2d22df",
+    "vocabulary.txt": "ff77588746d3a2595d32ab5b69ffd7b95ce2441ac57533cb66fc3eb575a115cf",
+}
+
+# The C# compiler of .NET Framework 4, on every Windows 10 and 11 computer, and the framework
+# libraries Echo.cs uses beyond its defaults.
+CSC = Path("Microsoft.NET", "Framework64", "v4.0.30319", "csc.exe")
+FRAMEWORK_LIBRARIES = ("System.Net.Http.dll",)
+
+# Where Inno Setup 6 installs its compiler: for one user, or for all.
+INNO_FOLDERS = (
+    Path(os.environ.get("LOCALAPPDATA", ""), "Programs", "Inno Setup 6"),
+    Path(os.environ.get("ProgramFiles(x86)", ""), "Inno Setup 6"),
+)
 
 # The embedded Python's search path: its standard library, its own folder and the
 # libraries. "import site" makes it read the libraries' .pth files.
@@ -80,10 +121,20 @@ RUNTIME_DLLS = (
     "msvcp140_codecvt_ids.dll",
 )
 
-# Files copied from the source at the ref, and from this folder.
-SOURCE_FILES = ("README.md", "CHANGELOG.md", "LICENSE")
-LAUNCHERS = ("Start Echo.bat", "Update yt-dlp.bat")
-README = "Read me.txt"
+# Parts of the libraries that Echo never loads: the tools onnxruntime converts models with,
+# and sherpa-onnx's libraries a second time, with command-line extras. Every folder called
+# "tests" goes too (trim). Together they are over a third of the files, and have the longest
+# paths, which matter because Windows allows 259 characters with the folder Echo is in.
+UNUSED = (
+    "Scripts",
+    "share",
+    "onnxruntime/quantization",
+    "onnxruntime/tools",
+    "onnxruntime/transformers",
+)
+
+# Files copied from the source to the app's folder.
+DOCUMENTS = ("CHANGELOG.md", "LICENSE")
 
 
 # --- DOWNLOADS ---
@@ -98,16 +149,18 @@ def digest(path: Path) -> str:
     return h.hexdigest()
 
 
-def fetch(url: str, sha256: str, name: str) -> Path:
+def fetch(url: str, sha256s: str | tuple[str, ...], name: str) -> Path:
     """Downloads `url` to build/downloads/`name` unless a correct copy is there already,
-    and returns the file once its SHA-256 matches `sha256`."""
+    and returns the file once its SHA-256 is `sha256s`, or one of them."""
+    if isinstance(sha256s, str):
+        sha256s = (sha256s,)
     path = DOWNLOADS / name
-    if not path.exists() or digest(path) != sha256:
+    if not path.exists() or digest(path) not in sha256s:
         DOWNLOADS.mkdir(parents=True, exist_ok=True)
         print(f"downloading {url}")
         with urllib.request.urlopen(url) as response, open(path, "wb") as out:
             shutil.copyfileobj(response, out)
-    if digest(path) != sha256:
+    if digest(path) not in sha256s:
         sys.exit(f"{name}: the SHA-256 does not match the pinned value")
     return path
 
@@ -115,33 +168,46 @@ def fetch(url: str, sha256: str, name: str) -> Path:
 # --- ECHO ---
 
 
-def run(command: list[str]) -> None:
-    """Runs a command, stopping the build if it fails."""
-    print(">", " ".join(command))
-    subprocess.run(command, check=True)
+def run(command: list[str], cwd: Path | None = None) -> None:
+    """Runs a command, in the folder `cwd` if given, stopping the build if it fails."""
+    print(">", " ".join(command), flush=True)
+    subprocess.run(command, check=True, cwd=cwd)
 
 
-def export(ref: str, dest: Path) -> str:
-    """Writes the repository's files at `ref` into `dest`, and returns Echo's version there."""
-    archive = dest.with_suffix(".zip")
-    run(["git", "-C", str(REPO), "archive", "--format=zip", "-o", str(archive), ref])
-    with zipfile.ZipFile(archive) as z:
-        z.extractall(dest)
-    archive.unlink()
+def export(ref: str | None, dest: Path) -> str:
+    """Writes the repository's files at `ref` into `dest`, or, when it is None, as they are
+    now (the ones git tracks or would add); returns Echo's version there."""
+    if ref is None:
+        listed = subprocess.run(
+            ["git", "-C", str(REPO), "ls-files", "-z", "-co", "--exclude-standard"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=True,
+        ).stdout
+        for name in filter(None, listed.split("\0")):
+            if (REPO / name).is_file():
+                (dest / name).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(REPO / name, dest / name)
+    else:
+        archive = dest.with_suffix(".zip")
+        run(["git", "-C", str(REPO), "archive", "--format=zip", "-o", str(archive), ref])
+        unzip(archive, dest)
+        archive.unlink()
     init = (dest / "src" / "echo_voice" / "__init__.py").read_text(encoding="utf-8")
     return re.search(r'__version__ = "([^"]+)"', init).group(1)
 
 
 def install(source: Path, site: Path, constraints: Path, work: Path) -> None:
     """Builds Echo's wheel from `source` and installs it, with its libraries, into `site`,
-    together with pip, which Update yt-dlp.bat uses."""
+    together with pip, which the app updates yt-dlp with."""
     # 1. Build the wheel
     pip = [sys.executable, "-m", "pip", "--disable-pip-version-check", "--no-input"]
     run([*pip, "wheel", "--no-deps", "--wheel-dir", str(work), str(source)])
     wheel = next(work.glob("echo_voice-*.whl"))
 
     # 2. Install it and its libraries: wheels only, and no .pyc files, which would record
-    #    this computer's paths (Python writes them on the first start instead)
+    #    this computer's paths (compile_python adds them without)
     run(
         [
             *pip,
@@ -164,6 +230,14 @@ def install(source: Path, site: Path, constraints: Path, work: Path) -> None:
     shutil.rmtree(site / "bin", ignore_errors=True)
     for record in site.glob("*.dist-info/direct_url.json"):
         record.unlink()
+
+
+def trim(site: Path) -> None:
+    """Removes what Echo never loads from the libraries: UNUSED, and their own tests."""
+    for name in UNUSED:
+        shutil.rmtree(site / name)
+    for folder in [p for p in site.rglob("tests") if p.is_dir()]:
+        shutil.rmtree(folder, ignore_errors=True)  # one inside another has gone already
 
 
 # --- FOLDER ---
@@ -201,19 +275,136 @@ def file_version(path: Path) -> str:
 
 
 def crlf(text: str) -> bytes:
-    """Returns `text` with Windows line endings, as UTF-8: cmd.exe needs them in a batch
-    file, and older versions of Notepad in a text file."""
+    """Returns `text` with Windows line endings, as UTF-8, which every version of Notepad
+    reads."""
     return text.replace("\r\n", "\n").replace("\n", "\r\n").encode("utf-8")
 
 
-def copy_documents(source: Path, folder: Path, version: str) -> None:
-    """Copies the README, changelog and licence from the source, and the batch files and the
-    read-me from this folder."""
-    for name in SOURCE_FILES:
-        shutil.copy2(source / name, folder / name)
-    for name in (*LAUNCHERS, README):
-        text = (HERE / name).read_text(encoding="utf-8").replace("{version}", version)
-        (folder / name).write_bytes(crlf(text))
+def compile_python(python: Path) -> None:
+    """Compiles the libraries with the Python they are for, so the first start doesn't have
+    to. The .pyc files record paths from the python folder down, not this computer's, and are
+    not checked against the sources (pip replaces both when it updates one)."""
+    run(
+        [
+            str(python / "python.exe"),
+            "-m",
+            "compileall",
+            "-q",
+            "-j",
+            "0",
+            "-s",
+            str(python),
+            "--invalidation-mode",
+            "unchecked-hash",
+            str(python / "Lib" / "site-packages"),
+        ]
+    )
+
+
+def copy_models(source: Path, dest: Path) -> None:
+    """Puts the three models into `dest`: the two that Echo's source names, at the addresses
+    and with the SHA-256s it gives, and Whisper."""
+    # 1. The speaker and vocal-separation models, as the source at the ref has them
+    code = (
+        "import json; from echo_voice import clean, identity;"
+        "print(json.dumps([[m.MODEL_NAME, m.MODEL_URL, m.MODEL_SHA256S]"
+        " for m in (identity, clean)]))"
+    )
+    listed = subprocess.run(
+        [sys.executable, "-c", code],
+        env=os.environ | {"PYTHONPATH": str(source / "src")},
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    dest.mkdir(parents=True)
+    for name, url, sha256s in json.loads(listed):
+        shutil.copy2(fetch(url, tuple(sha256s), name), dest / name)
+    # 2. Whisper, in a folder of its own
+    (dest / WHISPER_FOLDER).mkdir()
+    for name, sha256 in WHISPER_SHA256S.items():
+        file = fetch(f"{WHISPER_URL}/{name}", sha256, f"{WHISPER_FOLDER}-{name}")
+        shutil.copy2(file, dest / WHISPER_FOLDER / name)
+
+
+# --- ECHO.EXE ---
+
+
+def build_window(source: Path, folder: Path, work: Path, package: Path, version: str) -> None:
+    """Compiles Echo.exe into `folder` from the sources in `source`, with WebView2's libraries
+    from the NuGet package beside it."""
+    # 1. WebView2's libraries
+    with zipfile.ZipFile(package) as z:
+        for name in WEBVIEW2_FILES:
+            (folder / Path(name).name).write_bytes(z.read(name))
+
+    # 2. The icon, and the version Windows shows in the file's properties
+    write_icon(work / "Echo.ico")
+    (work / "Version.cs").write_text(
+        "using System.Reflection;\n"
+        '[assembly: AssemblyTitle("Echo")]\n'
+        '[assembly: AssemblyProduct("Echo")]\n'
+        '[assembly: AssemblyCompany("maymeridian")]\n'
+        '[assembly: AssemblyCopyright("Copyright (c) 2026 May (maymeridian)")]\n'
+        f'[assembly: AssemblyVersion("{version}.0")]\n'
+        f'[assembly: AssemblyInformationalVersion("{version}")]\n',
+        "utf-8",
+    )
+
+    # 3. Compile, from inside the work folder so no path of this computer is recorded
+    shutil.copy2(source / "Echo.cs", work / "Echo.cs")
+    shutil.copy2(source / "Echo.manifest", work / "Echo.manifest")
+    references = [folder / Path(name).name for name in WEBVIEW2_FILES if name.startswith("lib/")]
+    compiler = Path(os.environ.get("SystemRoot", "C:\\Windows")) / CSC
+    run(
+        [
+            str(compiler),
+            "/nologo",
+            "/target:winexe",
+            "/platform:x64",
+            "/optimize+",
+            "/warn:4",
+            "/warnaserror+",
+            "/utf8output",
+            "/codepage:65001",
+            "/win32icon:Echo.ico",
+            "/win32manifest:Echo.manifest",
+            *(f"/reference:{name}" for name in FRAMEWORK_LIBRARIES),
+            *(f"/reference:{path}" for path in references),
+            "/out:Echo.exe",
+            "Echo.cs",
+            "Version.cs",
+        ],
+        cwd=work,
+    )
+    shutil.copy2(work / "Echo.exe", folder / "Echo.exe")
+    shutil.copy2(source / "Echo.exe.config", folder / "Echo.exe.config")
+
+
+def build_installer(source: Path, folder: Path, work: Path, version: str, longest: int) -> Path:
+    """Makes the installer from `folder` with Inno Setup, and returns it. `longest`: the
+    longest path in the folder, from which the installer knows how deep Echo may be put."""
+    compiler = next((f / "ISCC.exe" for f in INNO_FOLDERS if (f / "ISCC.exe").is_file()), None)
+    if compiler is None:
+        sys.exit("Inno Setup 6 isn't installed: https://jrsoftware.org/isdl.php")
+    name = f"Echo-{version}-setup"
+    run(
+        [
+            str(compiler),
+            "/Qp",
+            f"/O{BUILD}",
+            f"/F{name}",
+            f"/DVersion={version}",
+            f"/DFolder={folder}",
+            f"/DLongest={longest}",
+            f"/DIcon={work / 'Echo.ico'}",
+            str(source / "Echo.iss"),
+        ]
+    )
+    return BUILD / f"{name}.exe"
+
+
+# --- NOTICES ---
 
 
 def licence(meta) -> str:
@@ -230,10 +421,12 @@ def licence(meta) -> str:
     return "; ".join(classifiers) or "see the licence files"
 
 
-def write_notices(folder: Path, version: str, runtime: str) -> None:
-    """Writes THIRD-PARTY-NOTICES.txt: Python, Deno, the C++ runtime (of version `runtime`),
-    and every library with its version, licence and the PyPI page that holds its source,
-    then Deno's licence text."""
+def write_notices(source: Path, folder: Path, package: Path, version: str, runtime: str) -> None:
+    """Writes THIRD-PARTY-NOTICES.txt: Python, Deno, WebView2's libraries, the C++ runtime (of
+    version `runtime`), the models, and every library with its version, licence and the PyPI
+    page that holds its source, then Deno's and WebView2's licence texts."""
+    with zipfile.ZipFile(package) as z:
+        webview2 = z.read("LICENSE.txt").decode("utf-8-sig")
     site = folder / "python" / "Lib" / "site-packages"
     rows = []
     for path in sorted(site.glob("*.dist-info/METADATA")):
@@ -243,7 +436,7 @@ def write_notices(folder: Path, version: str, runtime: str) -> None:
         rows.append(f"  Source: https://pypi.org/project/{name}/{release}/\n")
     text = "\n".join(
         [
-            f"Third-party software in the Windows download of Echo {version}",
+            f"Third-party software in the Windows app of Echo {version}",
             "",
             "Echo is released under the MIT licence (LICENSE). This folder also holds the",
             "software below, each under its own licence.",
@@ -256,9 +449,22 @@ def write_notices(folder: Path, version: str, runtime: str) -> None:
             "  Licence: MIT; the text is at the end of this file.",
             f"  Source: https://github.com/denoland/deno/releases/tag/v{DENO_VERSION}",
             "",
+            f"Microsoft Edge WebView2 SDK {WEBVIEW2_VERSION} (*WebView2*.dll)",
+            "  Licence: BSD 3-Clause; the text is at the end of this file.",
+            f"  Source: https://www.nuget.org/packages/Microsoft.Web.WebView2/{WEBVIEW2_VERSION}",
+            "",
             f"Microsoft Visual C++ runtime {runtime} (python\\vcruntime140*.dll, msvcp140*.dll)",
             "  Licence: distributable code under the Microsoft Visual Studio licence terms.",
             "  Source: https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist",
+            "",
+            "Models (models\\)",
+            "  wespeaker_en_voxceleb_resnet34_LM.onnx: the speaker model of WeSpeaker.",
+            "    Licence: CC BY 4.0. Source: https://github.com/wenet-e2e/wespeaker",
+            "  UVR-MDX-NET-Voc_FT.onnx: the vocal separation model of Ultimate Vocal Remover.",
+            "    Licence: none stated for the model file.",
+            "    Source: https://github.com/Anjok07/ultimatevocalremovergui",
+            "  whisper-base.en: OpenAI's Whisper base.en, converted by Systran.",
+            "    Licence: MIT. Source: https://huggingface.co/Systran/faster-whisper-base.en",
             "",
             "Python libraries (python\\Lib\\site-packages)",
             "Each library's licence files are in its .dist-info folder there. The PyPI page",
@@ -268,18 +474,22 @@ def write_notices(folder: Path, version: str, runtime: str) -> None:
             "",
             f"Deno {DENO_VERSION} licence",
             "",
-            (HERE / "deno-LICENSE.md").read_text(encoding="utf-8"),
+            (source / "deno-LICENSE.md").read_text(encoding="utf-8"),
+            "",
+            f"Microsoft Edge WebView2 SDK {WEBVIEW2_VERSION} licence",
+            "",
+            webview2,
         ]
     )
     (folder / "THIRD-PARTY-NOTICES.txt").write_bytes(crlf(text))
 
 
-# --- CHECKS AND THE ZIP ---
+# --- CHECKS ---
 
 
 def check_private(folder: Path) -> None:
     """Stops the build if any file holds this computer's home folder or the repository's
-    path, in either slash form and in UTF-8 or UTF-16, or if any compiled .pyc is present."""
+    path, in either slash form and in UTF-8 or UTF-16."""
     needles = set()
     for place in (Path.home(), REPO):
         for form in (str(place), place.as_posix()):
@@ -287,9 +497,7 @@ def check_private(folder: Path) -> None:
             needles.add(form.lower().encode("utf-16-le"))
     found = []
     for path in folder.rglob("*"):
-        if path.suffix == ".pyc":
-            found.append(path)
-        elif path.is_file():
+        if path.is_file():
             data = path.read_bytes().lower()
             if any(needle in data for needle in needles):
                 found.append(path)
@@ -297,21 +505,13 @@ def check_private(folder: Path) -> None:
         sys.exit("files that name this computer:\n" + "\n".join(map(str, found)))
 
 
-def pack(folder: Path, archive: Path) -> None:
-    """Zips `folder` under its own name, in sorted order."""
-    with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as z:
-        for path in sorted(folder.rglob("*")):
-            if path.is_file():
-                z.write(path, path.relative_to(folder.parent).as_posix())
-
-
 # --- MAIN ---
 
 
 def main() -> int:
-    """Builds the download for the ref given on the command line, and prints its size,
-    SHA-256 and longest path."""
-    parser = argparse.ArgumentParser(description="Build Echo's Windows download.")
+    """Builds the app and its installer for the ref given on the command line, and prints
+    their sizes, the installer's SHA-256 and the longest path."""
+    parser = argparse.ArgumentParser(description="Build Echo's Windows app and its installer.")
     parser.add_argument(
         "ref",
         nargs="?",
@@ -319,52 +519,68 @@ def main() -> int:
         help="the git ref to build (default: HEAD)",
     )
     parser.add_argument(
+        "--working-tree",
+        action="store_true",
+        help="build the files as they are now instead of a ref",
+    )
+    parser.add_argument(
+        "--no-installer",
+        action="store_true",
+        help="stop once the app's folder is made",
+    )
+    parser.add_argument(
         "--constraints",
         type=Path,
-        default=HERE / "constraints.txt",
-        help="the library versions to install (default: constraints.txt beside this script)",
+        help="the library versions to install (default: constraints.txt in the source)",
     )
     args = parser.parse_args()
 
-    # 1. Fetch Python and Deno
+    # 1. Fetch Python, Deno and WebView2's libraries
     python_zip = fetch(PYTHON_URL, PYTHON_SHA256, f"python-{PYTHON_VERSION}-embed-amd64.zip")
     deno_zip = fetch(DENO_URL, DENO_SHA256, f"deno-{DENO_VERSION}-x86_64-pc-windows-msvc.zip")
+    webview2 = fetch(WEBVIEW2_URL, WEBVIEW2_SHA256, f"webview2-{WEBVIEW2_VERSION}.nupkg")
 
-    # 2. Export Echo's source at the ref
+    # 2. Export Echo's source
     work = BUILD / "work"
     shutil.rmtree(work, ignore_errors=True)
     work.mkdir(parents=True)
-    version = export(args.ref, work / "source")
+    version = export(None if args.working_tree else args.ref, work / "source")
+    source = work / "source" / "packaging" / "windows"
 
-    # 3. Lay out the folder: Python with the C++ runtime, Deno, Echo with its libraries, and
-    #    the documents
+    # 3. Lay out the app's folder: Python with the C++ runtime, Echo and its libraries; Deno;
+    #    the models; Echo.exe; and the documents
     folder = BUILD / f"Echo-{version}"
     shutil.rmtree(folder, ignore_errors=True)
-    unzip(python_zip, folder / "python")
-    (folder / "python" / PTH_NAME).write_text(PTH, encoding="ascii")
-    runtime = copy_runtime(folder / "python")
+    python = folder / "python"
+    unzip(python_zip, python)
+    (python / PTH_NAME).write_text(PTH, encoding="ascii")
+    runtime = copy_runtime(python)
     unzip(deno_zip, folder / "deno")
-    site = folder / "python" / "Lib" / "site-packages"
-    install(work / "source", site, args.constraints.resolve(), work)
-    copy_documents(work / "source", folder, version)
-    write_notices(folder, version, runtime)
-    shutil.rmtree(work)
+    constraints = (args.constraints or source / "constraints.txt").resolve()
+    install(work / "source", python / "Lib" / "site-packages", constraints, work)
+    trim(python / "Lib" / "site-packages")
+    compile_python(python)
+    copy_models(work / "source", folder / "models")
+    build_window(source, folder, work, webview2, version)
+    for name in DOCUMENTS:
+        text = (work / "source" / name).read_text(encoding="utf-8")
+        (folder / Path(name).with_suffix(".txt")).write_bytes(crlf(text))
+    write_notices(source, folder, webview2, version, runtime)
 
     # 4. Check that nothing in it names this computer
     check_private(folder)
 
-    # 5. Zip it and report
-    archive = BUILD / f"Echo-{version}-windows.zip"
-    archive.unlink(missing_ok=True)
-    pack(folder, archive)
+    # 5. Report on the folder, then make the installer and report on that
     files = [p for p in folder.rglob("*") if p.is_file()]
-    longest = max(len(p.relative_to(folder.parent).as_posix()) for p in files)
+    longest = max(len(str(p.relative_to(folder))) for p in files)
     unpacked = sum(p.stat().st_size for p in files) / 1e6
-    zipped = archive.stat().st_size / 1e6
-    print(f"{archive}")
-    print(f"  {len(files)} files, {unpacked:.0f} MB unpacked, {zipped:.0f} MB zipped")
-    print(f"  SHA-256 {digest(archive)}")
-    print(f"  longest path inside: {longest} characters")
+    print(f"{folder}\n  {len(files)} files, {unpacked:.0f} MB, longest path {longest} characters")
+    if not args.no_installer:
+        installer = build_installer(source, folder, work, version, longest)
+        print(
+            f"{installer}\n  {installer.stat().st_size / 1e6:.0f} MB, SHA-256 {digest(installer)}"
+        )
+    shutil.rmtree(work)
     return 0
 
 

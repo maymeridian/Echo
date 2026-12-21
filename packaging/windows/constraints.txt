@@ -1,6 +1,6 @@
 # packaging/windows/constraints.txt
 # Author: maymeridian
-# Description: The library versions in the Windows download, as packaging/windows/build.py
+# Description: The library versions in the Windows app, as packaging/windows/build.py
 #              installs them: the versions Echo's tests pass with.
 #              - yt-dlp and yt-dlp-ejs follow YouTube's changes: move them to their latest
 #                release before each build.
@@ -68,5 +68,5 @@ typing-inspection==0.4.5
 urllib3==2.8.0
 uvicorn==0.54.0
 websockets==17.4
-yt-dlp==2026.12.6
+yt-dlp==2026.12.12
 yt-dlp-ejs==0.9.0

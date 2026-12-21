@@ -76,9 +76,13 @@ in every line are the ones to correct first.
 2. Echo creates a voice for the link immediately and opens the voice's page.
    A progress card on that page shows each processing step.
 
-A link pasted on a voice's own page adds the video to that voice. An uploaded
-file over a minute long goes through the same steps; a shorter file becomes
-one line.
+A link pasted on a voice's own page adds the video to that voice. A link to a
+playlist or a channel is refused, because Echo needs one video.
+
+**Upload a file** takes an audio or video file, which can also be dropped on
+the voice's page. A file over a minute long goes through the same steps as a
+video; a shorter one becomes one line. A clip without a voice in it (silence,
+or only music and background sound) is refused, and the message says why.
 
 ### Processing steps
 
@@ -99,8 +103,10 @@ A background job processes the recording in six steps:
    a voice check.
 
 One 25-minute video took 75 seconds from pasting the link to five picked
-lines. The job runs at below-normal priority, continues if the page is closed,
-and starts again if the computer stops part-way through.
+lines. At most two recordings are processed at once, at below-normal priority;
+others wait their turn. Processing continues while other pages of Echo are
+open. If Echo is closed or the computer stops part-way through, processing
+resumes at the next start, after the last step that was finished.
 
 ### How the voice is named
 
@@ -126,16 +132,16 @@ downloading it.
 
 ### When links stop working
 
-YouTube changes often, and an outdated yt-dlp stops working. In the Windows
-download, close Echo and open `Update yt-dlp.bat`. In an installation from
-source, update it in Echo's environment with:
+A recording that could not be processed stays in the voice's list with the
+reason and two buttons, **Try again** and **Remove**.
 
-```bash
-python -m pip install -U "yt-dlp[default]"
-```
+YouTube changes often, and an outdated yt-dlp stops working. When the download
+itself failed, a third button, **Update downloader and try again**, installs
+the latest yt-dlp from the Python Package Index first, which needs no restart.
 
-For YouTube, yt-dlp also needs a JavaScript runtime; it uses whichever of
-Node, Deno, Bun or QuickJS is installed. The Windows download includes Deno.
+For YouTube, yt-dlp also needs a JavaScript runtime. The Windows app includes
+Deno; an installation from source uses whichever of Node, Deno, Bun or QuickJS
+is installed.
 
 ### Recordings with more than one speaker
 
@@ -202,25 +208,29 @@ of separation on the scores is measured in
 
 ## Choosing the microphone
 
-1. Allow the browser to use a microphone. The sidebar's **Microphone** box
-   then lists the microphones by name.
-2. Choose your microphone in that box. Echo remembers it and, from then on,
-   asks the browser for exactly that microphone.
-3. Press **Test** to show its level for a few seconds without recording
+1. Choose your microphone in the sidebar's **Microphone** box. Echo remembers
+   it. **System default** is the one Windows uses for other programs.
+2. Press **Test** to show its level for a few seconds without recording
    anything.
 
 This choice matters on a computer with virtual audio devices, which
-streaming, headset and virtual-reality (VR) software add. A browser told to
-remember the permission stops asking which microphone to use and supplies the
-system's default, which is often one of those virtual devices and hears
-nothing.
+streaming, headset and virtual-reality (VR) software add. The system's default
+is often one of those, and hears nothing.
+
+The Windows app does not ask for permission to use the microphone, because
+only Echo's own page is shown in its window. If Windows itself blocks the
+microphone, Echo says so and shows **Open microphone settings**, where **Let
+desktop apps access your microphone** has to be on. In an installation from
+source, the browser asks first, and the box shows the microphones' names once
+it has permission.
 
 The microphone stays open between takes, so a browser that asks for
 permission every time the microphone is opened (Firefox, unless "Remember this
 decision" is ticked) asks only once. The microphone turns off after
 15 minutes without use, or when **Turn off** is pressed. If no sound at all is
 coming from it, the page says so during recording. If it is unplugged during a
-take, the take ends and is scored with what was recorded.
+take, the take ends and is scored with what was recorded; in a voice check
+such a take does not count, and the line can be recorded again.
 
 ## Practising a line
 
@@ -429,10 +439,17 @@ check leaves the line out unless you tick it.
 
 ## Where data is kept
 
-Voices, lines, takes, trainer attempts and voice checks are kept in `data/`
-(or wherever `--data` or `ECHO_DATA` points). Each file is written whole or
-not at all, so a crash cannot leave half a file, and a file that cannot be
-read is left out of its list while the rest still open.
+Voices, lines, takes, trainer attempts and voice checks are kept in
+`%LOCALAPPDATA%\Echo\data` by the Windows app, and in `data/` by an
+installation from source, unless `--data` or `ECHO_DATA` names another folder.
+Each file is written whole or not at all, so a crash cannot leave half a file,
+and a file that cannot be read is left out of its list while the rest still
+open. A voice whose own file cannot be read keeps its lines and appears as
+"Recovered voice".
+
+**The log.** The Windows app writes what happens in each start to `echo.log`
+in `%LOCALAPPDATA%\Echo`, and keeps the previous start's in
+`echo.previous.log`.
 
 **Scores from an earlier version** are recalculated. Each result is stamped
 with the version of the scoring that produced it. When the scoring changes,
