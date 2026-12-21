@@ -23,18 +23,22 @@ from __future__ import annotations
 from . import clean, line, sources
 from .analysis import AnalysisError, analyze
 from .scoring import CHECK_LINES
-from .store import Store
+from .store import Store, held
 
 WIDEN = 0.8  # s further back to look for the start of a sentence
+# In a voice's folder: held while a line is added to it. The jobs of two recordings of one
+# voice pick from both, so they often choose the same line at the same time.
+ADD_LOCK = "add.lock"
+ADD_WAIT = 30.0  # s to wait for another to add its line, which takes a fraction of a second
 
 
 # --- SUGGESTIONS ---
 
 
-def _added(store: Store, voice_id: str) -> set[tuple[str, float]]:
-    """(recording, line start) of every line the voice already has."""
+def _added(store: Store, voice_id: str) -> dict[tuple[str, float], dict]:
+    """The lines the voice already has, by (recording, line start)."""
     return {
-        (t["source"], round(t["line_start"], 2))
+        (t["source"], round(t["line_start"], 2)): t
         for t in store.list_targets()
         if t.get("voice_id") == voice_id and t.get("source") and t.get("line_start") is not None
     }
@@ -128,33 +132,54 @@ def _skip(store: Store, recording: dict, row: dict) -> None:
 # --- ADDING LINES ---
 
 
-def add_from_recording(store: Store, recording: dict, row: dict, auto: bool = False) -> dict | None:
-    """One line of a recording, added to the recording's voice. `auto`: picked
-    by Echo, not by hand, so it may be swapped out if the speaker changes, and
-    it is only added if it starts where its sentence does (None otherwise).
-    A line picked by hand is added as it is heard. Returns the new line's meta."""
+def _count(store: Store, voice_id: str) -> int:
+    """How many lines the voice has."""
+    return sum(1 for t in store.list_targets() if t.get("voice_id") == voice_id)
+
+
+def add_from_recording(
+    store: Store,
+    recording: dict,
+    row: dict,
+    want: int | None = None,
+) -> dict | None:
+    """One line of a recording, added to the recording's voice. `want`: it was
+    picked by Echo, not by hand, to give the voice that many lines. It may then be
+    swapped out if the speaker changes, and is only added if it starts where its
+    sentence does and the voice still wants it (None otherwise). A line picked by
+    hand is added as it is heard, or if the voice has it already, that one is
+    returned. Returns the line's meta."""
     # 1. Cut the line, widened back to its sentence's start if it can be.
     original, cleaned, timed, whole = _cut(store, recording, row)
+    auto = want is not None
     if auto and not whole:
         _skip(store, recording, row)
         return None
-    # 2. Add it, named by the recording's transcript if the cut starts as that does.
     words = [w["text"] for w in timed]
     name = row["text"] if _starts_as(timed, row) else " ".join(words)
-    meta = store.add_target(
-        name[:80],
-        cleaned,
-        words,
-        original,
-        word_times=timed,
-        source=recording["id"],
-        voice_name=recording["name"],
-        line_start=row["start"],
-        voice_id=recording["voice_id"],
-        auto=auto,
-    )
-    # 3. Put it in the voice check if there's room there.
-    store.tick_line(recording["voice_id"], meta["id"], CHECK_LINES)
+    voice_id = recording["voice_id"]
+    with held(store.voice_dir(voice_id) / ADD_LOCK, ADD_WAIT):
+        # 2. Leave it if another job or a click added it while it was cut.
+        if auto and _count(store, voice_id) >= want:
+            return None
+        same = _added(store, voice_id).get((recording["id"], round(row["start"], 2)))
+        if same is not None:
+            return None if auto else same
+        # 3. Add it, named by the recording's transcript if the cut starts as that does.
+        meta = store.add_target(
+            name[:80],
+            cleaned,
+            words,
+            original,
+            word_times=timed,
+            source=recording["id"],
+            voice_name=recording["name"],
+            line_start=row["start"],
+            voice_id=voice_id,
+            auto=auto,
+        )
+        # 4. Put it in the voice check if there's room there.
+        store.tick_line(voice_id, meta["id"], CHECK_LINES)
     return meta
 
 
@@ -166,12 +191,11 @@ def pick(
 ) -> list[dict]:
     """Add the best suggested lines until the voice has `want` lines. Returns
     the lines added; `report(done, total)` is told after each try."""
-    have = sum(1 for t in store.list_targets() if t.get("voice_id") == voice_id)
-    need = max(0, want - have)
+    need = max(0, want - _count(store, voice_id))
     added = []
     # A line that can't be used is skipped for the next best, within reason: 3 tries a line.
     for _ in range(3 * need):
-        if len(added) >= need:
+        if _count(store, voice_id) >= want:
             break
         best = suggestions(store, voice_id, 1)
         if not best:
@@ -183,7 +207,7 @@ def pick(
         if row is None:
             break
         try:
-            meta = add_from_recording(store, recording, row, auto=True)
+            meta = add_from_recording(store, recording, row, want)
         except AnalysisError:
             _skip(store, recording, row)  # silent once the background is gone, say
             meta = None

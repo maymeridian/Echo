@@ -8,6 +8,9 @@ Description: Tests for long recordings split into lines (sources.py), and the vo
 '''
 
 import json
+import threading
+import time
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -154,6 +157,56 @@ def test_a_failed_job_says_why(tmp_path):
     assert sources.run(folder) == 1
     meta = store.source_meta(meta["id"])
     assert meta["status"] == "failed" and "under a second" in meta["error"]
+
+
+def test_an_upload_that_does_not_read_is_not_kept(tmp_path):
+    """An uploaded file that isn't audio is deleted when its job fails, so it can't be tried
+    again; a file on this computer is left alone."""
+    store = Store(tmp_path / "data")
+    meta, folder = store.new_source("Not audio")
+    (folder / "upload.mp3").write_bytes(b"not audio" * 1000)
+    assert sources.run(folder) == 1
+    meta = store.source_meta(meta["id"])
+    assert meta["status"] == "failed" and "Couldn't read that file" in meta["error"]
+    assert not list(folder.glob("upload.*")) and not sources.can_retry(folder, meta)
+
+    mine = tmp_path / "mine.mp3"
+    mine.write_bytes(b"not audio" * 1000)
+    _, folder = store.new_source("Mine", file=str(mine))
+    assert sources.run(folder) == 1 and mine.is_file()
+
+
+def test_a_long_recording_is_transcribed_in_pieces_cut_where_it_is_quiet(monkeypatch):
+    """A recording over PIECE long is transcribed in pieces, each cut at the quietest moment
+    of the time before its end, and its words are timed from the recording's start."""
+    # 1. 25 s of noise with quiet from 8.0 to 9.0 s and from 16.5 to 17.5 s; pieces of 10 s.
+    monkeypatch.setattr(sources, "PIECE", 10)
+    monkeypatch.setattr(sources, "CUT_SEARCH", 4)
+    y = np.random.default_rng(0).normal(0, 0.1, 25 * SR).astype(np.float32)
+    for start in (8.0, 16.5):
+        y[int(start * SR) : int((start + 1) * SR)] *= 0.01
+    cuts = [round(first / SR, 2) for first, _ in sources.pieces(y)]
+    assert cuts[0] == 0 and 8.0 < cuts[1] < 9.0 and 16.5 < cuts[2] < 17.5
+    assert [last for _, last in sources.pieces(y)] == [
+        *(first for first, _ in sources.pieces(y)[1:]),
+        len(y),
+    ]
+    assert sources.pieces(y[: 10 * SR]) == [(0, 10 * SR)]
+
+    # 2. A recogniser that hears one word, half a second into whatever it is given.
+    class Recogniser:
+        """Stands in for Whisper."""
+
+        def transcribe(self, clip, **options):
+            """One segment of one word."""
+            said = SimpleNamespace(word=" ready", start=0.5, end=0.9, probability=0.9)
+            return [SimpleNamespace(end=len(clip) / SR, words=[said])], None
+
+    monkeypatch.setattr("echo_voice.line.load_model", lambda threads: Recogniser())
+    shares = []
+    heard = sources.transcribe_words(y, shares.append)
+    assert [w["start"] for w in heard] == pytest.approx([c + 0.5 for c in cuts], abs=0.01)
+    assert shares == sorted(shares) and shares[-1] == 1.0
 
 
 # --- SUGGESTIONS, THE VOICE AT A GLANCE, AND OLDER LINES ---
@@ -424,19 +477,19 @@ def test_a_line_that_starts_mid_sentence_is_widened_or_left_out(tmp_path, monkey
     monkeypatch.setattr(store, "tick_line", lambda *a: None)
 
     # 3. A line that starts where its sentence does is cut as the recording says.
-    whole = autopick.add_from_recording(store, recording, rows[0], auto=True)
+    whole = autopick.add_from_recording(store, recording, rows[0], want=5)
     assert whole["name"] == "So there is that." and whole["seconds"] == pytest.approx(1.2, abs=0.01)
 
     # 4. One that starts mid-sentence is widened back to the sentence's start, and named as it
     # is heard.
-    widened = autopick.add_from_recording(store, recording, rows[1], auto=True)
+    widened = autopick.add_from_recording(store, recording, rows[1], want=5)
     assert widened["words"][:3] == ["Most", "of", "the"]
     assert widened["seconds"] == pytest.approx(3.3, abs=0.01)
     assert widened["name"].startswith("Most of the boats") and widened["line_start"] == 3.0
 
     # 5. With no room to look back, auto-pick leaves it out and remembers, so it isn't
     # suggested again.
-    assert autopick.add_from_recording(store, recording, rows[2], auto=True) is None
+    assert autopick.add_from_recording(store, recording, rows[2], want=5) is None
     assert store.source_meta(meta["id"])["skipped"] == [5.5]
     monkeypatch.setattr(autopick.sources, "rank", lambda rows, speaker=0: [(3.0, 2), (2.0, 0)])
     assert [s["text"] for s in autopick.suggestions(store, owner["id"])] == ["So there is that."]
@@ -444,3 +497,46 @@ def test_a_line_that_starts_mid_sentence_is_widened_or_left_out(tmp_path, monkey
     # 6. Picked by hand it is still added, as heard.
     by_hand = autopick.add_from_recording(store, recording, rows[2])
     assert by_hand["name"] == "then me, at least." and by_hand["auto"] is False
+
+
+def test_two_jobs_picking_for_one_voice_add_each_line_once(tmp_path, monkeypatch):
+    """Two recordings of one voice that finish together pick from both, and still give it five
+    different lines; a line picked by hand that it already has isn't added again."""
+    from echo_voice import autopick
+
+    # 1. A voice with two ready recordings of six lines each.
+    store = Store(tmp_path)
+    owner = store.new_voice("Someone")["id"]
+    for name in ("first", "second"):
+        meta, folder = store.new_source(name, status="ready")
+        store.update_source(meta["id"], voice_id=owner)
+        rows = [row(f"This is line {i}.", 4.0 * i, 4.0 * i + 3) for i in range(6)]
+        (folder / sources.LINES).write_text(json.dumps(rows), "utf-8")
+
+    # 2. Stand-ins for cutting a line, which takes a moment, and for its gender reading.
+    def cut(store, recording, line):
+        """The line as heard, after a pause in which the other job cuts it too."""
+        time.sleep(0.05)
+        y = np.zeros(1600, dtype=np.float32)
+        clip = SimpleNamespace(y=y, duration=0.1, median_f0=200.0, formant_ceiling=5000.0)
+        said = [{"text": w, "start": 0.0, "end": 0.1} for w in line["text"].split()]
+        return y, clip, said, True
+
+    monkeypatch.setattr(autopick, "_cut", cut)
+    monkeypatch.setattr("echo_voice.gender.score", lambda clip: None)
+
+    # 3. Both jobs pick at once, each with a store of its own as a separate process has.
+    jobs = [threading.Thread(target=autopick.pick, args=(Store(tmp_path), owner)) for _ in "ab"]
+    for job in jobs:
+        job.start()
+    for job in jobs:
+        job.join()
+    lines = [(t["source"], t["line_start"]) for t in store.list_targets()]
+    assert len(lines) == len(set(lines)) == autopick.CHECK_LINES
+
+    # 4. One of them again, picked by hand.
+    have = store.list_targets()[0]
+    recording = store.source_meta(have["source"])
+    line = next(r for r in rows if r["start"] == have["line_start"])
+    assert autopick.add_from_recording(store, recording, line)["id"] == have["id"]
+    assert len(store.list_targets()) == autopick.CHECK_LINES

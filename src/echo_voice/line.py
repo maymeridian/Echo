@@ -23,9 +23,12 @@ from difflib import SequenceMatcher
 
 import numpy as np
 
+from .models import ModelError, installed
+
 # --- THE RECOGNISER ---
 
 MODEL = "base.en"  # Whisper's English base model: about 30 s for 25 minutes on a CPU
+MODEL_FOLDER = "whisper-base.en"  # the folder it is in when it was installed with the app
 # Beam search at temperature 0 only. faster-whisper's default
 # retries an unsure pass with random sampling at rising temperatures, which
 # made the same audio come back differently from run to run (4 transcripts in
@@ -37,14 +40,34 @@ _lock = threading.Lock()
 _model = None
 
 
+def load_model(threads: int):
+    """The Whisper model on the CPU, in 8 bits, running on this many threads: from the
+    folder installed with the app, else by its name, which faster-whisper downloads from
+    Hugging Face the first time. ModelError if it can't."""
+    from faster_whisper import WhisperModel
+
+    folder = installed(MODEL_FOLDER)
+    try:
+        return WhisperModel(
+            str(folder or MODEL),
+            device="cpu",
+            compute_type="int8",
+            cpu_threads=threads,
+        )
+    except Exception as exc:  # the download raises a family of errors
+        if folder:
+            raise
+        raise ModelError(
+            "Couldn't download the speech recogniser. Check the internet connection and try again."
+        ) from exc
+
+
 def _get_model():
-    """The Whisper model on the CPU (8-bit, two threads), loaded the first time."""
+    """The Whisper model with two threads, loaded the first time."""
     global _model
     with _lock:
         if _model is None:
-            from faster_whisper import WhisperModel
-
-            _model = WhisperModel(MODEL, device="cpu", compute_type="int8", cpu_threads=2)
+            _model = load_model(threads=2)
         return _model
 
 

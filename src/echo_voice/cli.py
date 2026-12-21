@@ -3,6 +3,7 @@ src/echo_voice/cli.py
 Author: maymeridian
 Description: The echo-voice command: practise a voice impression and see how close you get.
              - serve: run the practice app in your browser (the speaker model is fetched first).
+               The Windows app runs desktop.py instead.
              - score: score one recording against a target clip, as text or as JSON.
              - import: split a long recording or a video link (YouTube and others) into lines
                to practise.
@@ -73,9 +74,13 @@ def main(argv: list[str] | None = None) -> int:
         import uvicorn
 
         from . import identity
+        from .models import ModelError
         from .server import LOCAL_HOSTS, create_app
 
-        identity.model_path()  # download now rather than during the first take
+        try:
+            identity.model_path()  # download now rather than during the first take
+        except ModelError as exc:
+            print(exc, "It is tried again when it is needed.", file=sys.stderr)
         # Listening beyond this computer (--host 0.0.0.0, to use it from a
         # phone, say), the address the page is reached by can't be known.
         local = args.host in ("127.0.0.1", "localhost")

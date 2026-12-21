@@ -14,6 +14,7 @@ Description: Keeps voices, their lines (targets), takes and long recordings on d
                <data>/sources/<source_id>/meta.json       status of the job (sources.py)
                                          /audio.flac      16 kHz mono
                                          /lines.json
+               <data>/trash/                              folders being deleted (`_discard`)
              - JSON files are written whole or not at all (`_write`), and a list leaves out a
                file that doesn't read (`_listed`), so a file damaged by a crash doesn't stop the
                rest opening.
@@ -52,9 +53,18 @@ def _write(path: Path, text: str) -> None:
     """Write a file whole or not at all: to a neighbour first, then swapped in.
     Written in place, a crash or a full disk part-way would leave half a JSON
     file, and the voice or line it describes would stop opening; another
-    thread reading at that moment would see half of it too."""
+    thread reading at that moment would see half of it too. The neighbour is on
+    the disk itself before the swap: a power cut could otherwise leave the
+    file's name there with nothing in it."""
     tmp = path.with_name(f"{path.name}.{secrets.token_hex(4)}.tmp")
-    tmp.write_text(text, "utf-8")
+    try:
+        with open(tmp, "w", encoding="utf-8") as out:
+            out.write(text)
+            out.flush()
+            os.fsync(out.fileno())
+    except BaseException:  # a full disk, say: the old file stays as it was
+        tmp.unlink(missing_ok=True)
+        raise
     # 40 tries 25 ms apart: up to a second.
     for _ in range(40):
         try:
@@ -79,6 +89,24 @@ def _load(path: Path):
             time.sleep(0.025)
 
 
+def lock_file(handle) -> bool:
+    """Take the operating system's lock on an open file, which processes share. False if
+    another handle has it. Closing the handle lets go, as the process ending does."""
+    try:
+        if sys.platform == "win32":
+            import msvcrt
+
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return False
+    return True
+
+
 @contextmanager
 def held(path: Path, seconds: float = 5.0):
     """Hold an operating-system lock on `path` (created if missing), shared
@@ -90,26 +118,16 @@ def held(path: Path, seconds: float = 5.0):
     handle = open(path, "a+b")  # noqa: SIM115 (the lock lasts as long as the handle)
     try:
         deadline = time.monotonic() + seconds
-        while True:
-            try:
-                if sys.platform == "win32":
-                    import msvcrt
-
-                    handle.seek(0)
-                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-                else:
-                    import fcntl
-
-                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except OSError as exc:
-                if time.monotonic() > deadline:
-                    raise TimeoutError(f"{path} stayed locked for {seconds} s") from exc
-                time.sleep(0.01)
+        while not lock_file(handle):
+            if time.monotonic() > deadline:
+                raise TimeoutError(f"{path} stayed locked for {seconds} s")
+            time.sleep(0.01)
         try:
             yield
         finally:
-            if sys.platform == "win32":
+            if sys.platform == "win32":  # at once: Windows may take a moment after a close
+                import msvcrt
+
                 handle.seek(0)
                 msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
     finally:
@@ -130,6 +148,10 @@ def _listed(paths) -> list:
 
 class NotFound(LookupError):
     """No voice, line, take, check or recording with that id (the server answers 404)."""
+
+
+class InUse(PermissionError):
+    """What was to be deleted is open in this program or another (the server answers 409)."""
 
 
 def _now() -> str:
@@ -160,6 +182,31 @@ class Store:
         self.sources.mkdir(parents=True, exist_ok=True)
         self.voices = Path(root) / "voices"
         self.voices.mkdir(parents=True, exist_ok=True)
+        self.trash = Path(root) / "trash"
+
+    # --- DELETING ---
+
+    def empty_trash(self) -> None:
+        """Delete what an earlier run was still deleting when it stopped."""
+        shutil.rmtree(self.trash, ignore_errors=True)
+
+    def _discard(self, folder: Path) -> None:
+        """Delete a folder: all of it, or nothing. It is moved away first, in one step that
+        Windows refuses while a file in it is open; deleted in place, it would stop at that
+        file with the rest already gone. A job that has just ended can hold its log open for
+        a moment, and a clip may be playing, so the move is tried for up to 10 s (50 tries
+        0.2 s apart), then InUse is raised."""
+        self.trash.mkdir(exist_ok=True)
+        gone = self.trash / secrets.token_hex(6)
+        for attempt in range(50):
+            try:
+                os.replace(folder, gone)
+                break
+            except PermissionError as exc:
+                if attempt == 49:
+                    raise InUse(f"{folder} is in use") from exc
+                time.sleep(0.2)
+        shutil.rmtree(gone, ignore_errors=True)  # anything left goes with empty_trash
 
     # --- VOICES ---
     # A voice is a person or character, with lines and recordings.
@@ -204,7 +251,7 @@ class Store:
 
     def delete_voice(self, voice_id: str) -> None:
         """Delete the voice's folder: its meta and its checks."""
-        shutil.rmtree(self.voice_dir(voice_id))
+        self._discard(self.voice_dir(voice_id))
 
     def tick_line(self, voice_id: str, line_id: str, limit: int) -> None:
         """Put a new line in the voice check if lines were picked for it by
@@ -246,31 +293,78 @@ class Store:
         with self.lock:
             _write(self.voice_dir(voice_id) / "checks" / f"{record['id']}.json", json.dumps(record))
 
-    # --- DATA FROM EARLIER VERSIONS ---
+    # --- WHOSE LINES AND RECORDINGS ARE ---
 
     def migrate(self) -> None:
-        """Give every recording and line a voice. Before voices existed, a
-        recording's name stood for the voice, and a line cut from it was named
-        "<recording>: <words>"; a clip's own name was the voice's."""
-        # 1. Recordings: the voice named after them.
+        """Give every recording and line a voice that is there. Before voices
+        existed, a recording's name stood for the voice, and a line cut from it
+        was named "<recording>: <words>"; a clip's own name was the voice's."""
+        with self.lock:
+            # 1. Voices whose file was damaged, and ones merged into another.
+            self._recover_voices()
+            self._follow_merges()
+            # 2. Recordings: the voice named after them.
+            for meta in self.list_sources():
+                if not meta.get("voice_id") and meta["status"] != "uploading":
+                    voice_id = self.voice_named(meta["name"] or "Untitled")["id"]
+                    self.update_source(meta["id"], voice_id=voice_id)
+            # 3. Lines: their recording's voice, else the voice their name gives.
+            recordings = {m["id"]: m for m in self.list_sources()}
+            for meta in _listed(self.root.glob("*/meta.json")):
+                if meta.get("voice_id"):
+                    continue
+                recording = recordings.get(meta.get("source") or "")
+                if recording and recording.get("voice_id"):
+                    voice_id = recording["voice_id"]
+                else:
+                    voice_id = self.voice_for_line(meta["name"])["id"]
+                self.update_target(meta["id"], voice_id=voice_id)
+            # 4. Lines cut from a recording before they kept a link to it.
+            self._link_old_lines(recordings)
+
+    def _recover_voices(self) -> None:
+        """A voice whose meta.json doesn't read, after a power cut say, gets a new one: its
+        name is lost, but its lines and their takes aren't."""
+        for path in self.voices.glob("*/meta.json"):
+            try:
+                _load(path)
+            except OSError:
+                continue  # held by something for a moment, not damaged
+            except ValueError:
+                meta = {
+                    "id": path.parent.name,
+                    "name": "Recovered voice",
+                    "created": _now(),
+                    "check_lines": None,
+                }
+                _write(path, json.dumps(meta, indent=2))
+
+    def _follow_merges(self) -> None:
+        """What was added to a voice before it was merged into another goes along: its
+        lines, recordings and voice checks. (A link's voice joins its channel's once the
+        video is known, sources._name_voice.)"""
+        metas = {m["id"]: m for m in _listed(self.voices.glob("*/meta.json"))}
+        merged = {}
+        for voice_id, meta in metas.items():
+            seen = {voice_id}
+            while meta and meta.get("merged_into") and meta["merged_into"] not in seen:
+                seen.add(meta["merged_into"])
+                meta = metas.get(meta["merged_into"])
+            if meta and meta["id"] != voice_id:
+                merged[voice_id] = meta["id"]
+        if not merged:
+            return
+        for meta in _listed(self.root.glob("*/meta.json")):
+            if meta.get("voice_id") in merged:
+                self.update_target(meta["id"], voice_id=merged[meta["voice_id"]])
         for meta in self.list_sources():
-            if not meta.get("voice_id") and meta["status"] != "uploading":
-                voice_id = self.voice_named(meta["name"] or "Untitled")["id"]
-                self.update_source(meta["id"], voice_id=voice_id)
-        # 2. Lines: their recording's voice, else the voice their name gives.
-        recordings = {m["id"]: m for m in self.list_sources()}
-        for path in self.root.glob("*/meta.json"):
-            meta = _load(path)
-            if meta.get("voice_id"):
-                continue
-            recording = recordings.get(meta.get("source") or "")
-            if recording and recording.get("voice_id"):
-                voice_id = recording["voice_id"]
-            else:
-                voice_id = self.voice_for_line(meta["name"])["id"]
-            self.update_target(meta["id"], voice_id=voice_id)
-        # 3. Lines cut from a recording before they kept a link to it.
-        self._link_old_lines(recordings)
+            if meta.get("voice_id") in merged:
+                self.update_source(meta["id"], voice_id=merged[meta["voice_id"]])
+        for old, new in merged.items():
+            for path in (self.voices / old / "checks").glob("*.json"):
+                folder = self.voices / new / "checks"
+                folder.mkdir(exist_ok=True)
+                os.replace(path, folder / path.name)
 
     def _link_old_lines(self, recordings: dict) -> None:
         """Lines cut from a recording before lines kept a link to it. Their
@@ -278,8 +372,7 @@ class Store:
         recording's line that starts with that text is the one, if only one does.
         Text under 8 characters is too little to tell."""
         by_name = {m["name"]: m for m in recordings.values() if m["status"] == "ready"}
-        for path in self.root.glob("*/meta.json"):
-            meta = _load(path)
+        for meta in _listed(self.root.glob("*/meta.json")):
             if meta.get("source") or ": " not in meta["name"]:
                 continue
             prefix, text = meta["name"].split(": ", 1)
@@ -374,18 +467,8 @@ class Store:
             return None
 
     def delete_source(self, source_id: str) -> None:
-        """Delete the recording's folder, trying for up to 10 s (50 tries 0.2 s apart)."""
-        path = self.source_dir(source_id)
-        for attempt in range(50):
-            # A job that has just finished can hold its log open for a moment
-            # while Python shuts down, and Windows won't delete an open file.
-            try:
-                shutil.rmtree(path)
-                return
-            except PermissionError:
-                if attempt == 49:
-                    raise
-                time.sleep(0.2)
+        """Delete the recording's folder."""
+        self._discard(self.source_dir(source_id))
 
     # --- LINES ---
 
@@ -469,7 +552,7 @@ class Store:
 
     def delete_target(self, target_id: str) -> None:
         """Delete the line's folder, with its takes and trainer attempts."""
-        shutil.rmtree(self._target_dir(target_id))
+        self._discard(self._target_dir(target_id))
 
     def target_audio(self, target_id: str) -> Path:
         """The cleaned line's WAV file."""
@@ -578,9 +661,11 @@ class Store:
         return out
 
     def last_take(self, target_id: str) -> dict | None:
-        """The latest take on a line; None if it has none."""
-        paths = sorted((self._target_dir(target_id) / "takes").glob("*.json"))
-        return _load(paths[-1]) if paths else None
+        """The latest take on a line that reads; None if it has none."""
+        for path in sorted((self._target_dir(target_id) / "takes").glob("*.json"), reverse=True):
+            if record := _listed([path]):
+                return record[0]
+        return None
 
     def take(self, target_id: str, take_id: str) -> dict:
         """One take's record."""

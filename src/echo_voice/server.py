@@ -8,7 +8,11 @@ Description: The local web server: serves the page and answers its API.
                LOCAL_HOSTS is refused (DNS rebinding), and a request that changes something must
                come from Echo's own page, not from another site.
              - Each long recording is processed by a job in a separate process at below-normal
-               priority (sources.py), started again if it stops early.
+               priority (sources.py), at most MAX_JOBS at a time, and started again if it
+               stops early. The Windows app stops them when it closes (app.state.stop_jobs),
+               and they start again with it.
+             - What reads or writes the data folder runs on a worker thread, never on the event
+               loop, so a slow request doesn't hold up the others.
              - Takes from before the scoring last changed are scored again in the background
                when the app starts.
 '''
@@ -23,10 +27,11 @@ import subprocess
 import sys
 import threading
 from pathlib import Path
+from typing import Annotated
 
 import numpy as np
 import soundfile as sf
-from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
@@ -46,6 +51,7 @@ from .analysis import (
     speaker_ceiling,
     steadied,
 )
+from .models import ModelError
 from .scoring import (
     CHECK_LINES,
     MIN_CHECK_LINES,
@@ -55,7 +61,7 @@ from .scoring import (
     voice_check,
     word_drill,
 )
-from .store import NotFound, Store
+from .store import InUse, NotFound, Store
 
 MAX_UPLOAD_BYTES = 8 * 1024 * 1024  # 30 s of 16-bit mono at 16 kHz is under 1 MB
 MAX_SOURCE_BYTES = 4 * 1024**3  # 4 GB: a long video
@@ -63,6 +69,9 @@ MAX_SLICE_SECONDS = 90.0  # of a long recording, sent to the page at once
 # A line this far from its voice's usual pitch has an untrustworthy pitch reading.
 SUSPECT_SEMITONES = 7.0
 JOB_ATTEMPTS = 3  # starts of a recording's job before it is marked failed
+# Jobs at a time. Each takes up to 4 threads and about 2 GB of memory; with two, a short video
+# doesn't wait for a long one.
+MAX_JOBS = 2
 # The names the page may be reached by when the server listens on this computer
 # only. Any other Host is refused, which stops DNS rebinding: a web page whose
 # own domain is made to point at 127.0.0.1 could otherwise read the API, your
@@ -70,6 +79,28 @@ JOB_ATTEMPTS = 3  # starts of a recording's job before it is marked failed
 LOCAL_HOSTS = ("127.0.0.1", "localhost", "testserver")
 FINISHED = {"ready", "failed"}  # a recording's statuses once its job is done with it
 STATIC = Path(__file__).parent / "static"  # the page's files
+
+
+async def json_body(request: Request) -> dict:
+    """The request's JSON body, for a handler that runs on a worker thread; a clear 422 if
+    it isn't an object."""
+    try:
+        body = await request.json()
+    except ValueError as exc:
+        raise HTTPException(422, "That request isn't JSON.") from exc
+    if not isinstance(body, dict):
+        raise HTTPException(422, "That request isn't a JSON object.")
+    return body
+
+
+# What a handler that takes the body as an object declares it as.
+JsonBody = Annotated[dict, Depends(json_body)]
+
+
+def far_off(f0: float | None, usual: float | None) -> bool:
+    """Is a line's pitch too far from its voice's usual to be trusted? It is then creaky
+    voice, or a pitch tracker off by an octave."""
+    return bool(usual and f0 and abs(12 * np.log2(f0 / usual)) > SUSPECT_SEMITONES)
 
 
 def number(body: dict, key: str, default, kind=int):
@@ -96,11 +127,13 @@ def attempted_word(record: dict, timed: list[dict]) -> dict | None:
 def create_app(
     data_dir: str | Path | None = None,
     hosts: tuple[str, ...] | None = LOCAL_HOSTS,
+    desktop: bool = False,
 ) -> FastAPI:
     """The app: the page, and its API over the data folder `data_dir` (else
     $ECHO_DATA, else ./data). `hosts`: the Host names to answer to, or None
     for any (the server was asked to listen beyond this computer, so its
-    address isn't known)."""
+    address isn't known). `desktop`: the page is shown in the Windows app's
+    window rather than a browser, and words its advice for that."""
     store = Store(Path(data_dir or os.environ.get("ECHO_DATA", "data")))
     targets: dict[str, Voice] = {}  # analysed targets, so each take only analyses itself
     steady: dict[tuple[str, float], Voice] = {}  # the same, with formants at their voice's ceiling
@@ -134,6 +167,7 @@ def create_app(
     # --- RECORDING JOBS ---
 
     job_lock = threading.Lock()  # requests are served on several threads
+    closing = threading.Event()  # set once the app is closing: no job starts after that
 
     def start_job(meta: dict) -> dict:
         """Make sure an unfinished recording has a job working on it. Returns
@@ -141,11 +175,15 @@ def create_app(
 
         A job is a separate process at below-normal priority (sources.py), so
         it keeps going if the page closes. If one stopped early, for example
-        because the computer was shut down, it starts again, up to three times."""
+        because the computer was shut down, it starts again, up to three times.
+        With MAX_JOBS running, the recording waits; the page asks after unfinished
+        ones every 1.5 s, which starts it when there's room."""
         if meta["status"] in FINISHED or meta["status"] == "uploading":
             return meta
         with job_lock:  # two polls at once would start two jobs
-            # 1. Nothing to do if it's finished, or a job is already on it.
+            # 1. Nothing to do if it's finished, a job is already on it, or the app is closing.
+            if closing.is_set():
+                return meta
             meta = store.source_meta(meta["id"])
             if meta["status"] in FINISHED or meta["status"] == "uploading":
                 return meta
@@ -155,6 +193,10 @@ def create_app(
             folder = store.source_dir(meta["id"])
             if sources.job_running(folder):  # a previous server's job, or `echo-voice import`
                 return meta
+            if sum(1 for j in jobs.values() if j.poll() is None) >= MAX_JOBS:
+                if meta["status"] == "queued":
+                    return meta
+                return store.update_source(meta["id"], status="queued", progress=None)
             # 2. One that kept stopping is given up on.
             attempts = meta.get("attempts", 0)
             if attempts >= JOB_ATTEMPTS:
@@ -177,6 +219,42 @@ def create_app(
                     creationflags=flags,
                 )
             return meta
+
+    def end_job(job: subprocess.Popen) -> None:
+        """Stop a job of ours, waiting up to 10 s for it; subprocess.TimeoutExpired if it
+        is still there. A venv's python.exe on Windows is a launcher with the real
+        interpreter as its child, so the whole tree has to go (/T), forced (/F)."""
+        if sys.platform == "win32":
+            kill = ["taskkill", "/F", "/T", "/PID", str(job.pid)]
+            subprocess.run(
+                kill,
+                capture_output=True,
+                check=False,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+        else:
+            job.terminate()
+        job.wait(timeout=10)
+
+    def stop_jobs() -> None:
+        """The app is closing: stop every job, and start no more. A start that is cut short
+        this way doesn't count towards JOB_ATTEMPTS, so closing Echo often while a long
+        video is processed doesn't mark it failed. The next start carries on with it."""
+        with job_lock:
+            closing.set()
+            for source_id, job in list(jobs.items()):
+                if job.poll() is not None:
+                    continue
+                try:
+                    end_job(job)
+                    meta = store.source_meta(source_id)
+                    if meta["status"] not in FINISHED:
+                        attempts = max(0, meta.get("attempts", 1) - 1)
+                        store.update_source(source_id, attempts=attempts)
+                except (NotFound, OSError, subprocess.TimeoutExpired) as exc:
+                    print(f"Couldn't stop job {source_id}: {exc!r}", file=sys.stderr, flush=True)
+
+    app.state.stop_jobs = stop_jobs
 
     # --- SCORING AGAIN ---
 
@@ -291,17 +369,29 @@ def create_app(
 
     # --- START-UP ---
 
-    store.migrate()  # data from before voices existed
+    store.empty_trash()
+    store.migrate()  # lines and recordings without a voice
 
     # Pick up recordings that were still being processed when the app last stopped.
     for meta in store.list_sources():
         if meta["status"] == "uploading":
-            store.update_source(meta["id"], status="failed", error="The upload didn't finish.")
+            store.update_source(
+                meta["id"],
+                status="failed",
+                error="The upload didn't finish.",
+                incomplete=True,
+            )
             continue
-        ready = meta["status"] == "ready"
-        if ready and any("speaker" not in r for r in store.source_lines(meta["id"]) or []):
-            # From before speakers were found: the job finds them, keeping the lines.
-            meta = store.update_source(meta["id"], status="queued", attempts=0)
+        if meta["status"] == "ready":
+            rows = store.source_lines(meta["id"])
+            if rows is None:
+                # Its lines don't read, after a power cut say: the job finds them again.
+                redo = sources.can_retry(store.source_dir(meta["id"]), meta)
+            else:
+                # From before speakers were found: the job finds them, keeping the lines.
+                redo = any("speaker" not in r for r in rows)
+            if redo:
+                meta = store.update_source(meta["id"], status="queued", attempts=0)
         start_job(meta)
 
     # --- ERRORS AND CACHING ---
@@ -310,6 +400,19 @@ def create_app(
     async def not_found(_: Request, __: NotFound) -> JSONResponse:
         """A voice, line, take, check or recording that isn't there: 404."""
         return JSONResponse({"detail": "Not found."}, status_code=404)
+
+    @app.exception_handler(InUse)
+    async def in_use(_: Request, __: InUse) -> JSONResponse:
+        """Something to be deleted is still open: 409, and nothing of it is gone."""
+        return JSONResponse(
+            {"detail": "That is still in use; try again in a moment."},
+            status_code=409,
+        )
+
+    @app.exception_handler(ModelError)
+    async def no_model(_: Request, exc: ModelError) -> JSONResponse:
+        """A model that couldn't be downloaded: 503, with what to do."""
+        return JSONResponse({"detail": str(exc)}, status_code=503)
 
     @app.middleware("http")
     async def always_check_for_a_newer_page(request: Request, call_next):
@@ -413,25 +516,36 @@ def create_app(
 
     # --- USUAL PITCH ---
 
-    def typical_pitch(voice_id: str | None, but: str | None = None) -> float | None:
-        """The voice's usual pitch: from its recordings (at least 5 lines),
-        else its other lines (at least 3; `but` is one to leave out)."""
-        if not voice_id:
-            return None
-        rows = []
-        for s in store.list_sources():
+    def recorded_pitch(voice_id: str, recordings: list[dict] | None = None) -> float | None:
+        """The voice's usual pitch in its recordings, from at least 5 lines; None
+        with fewer. `recordings`: every recording, if they have been read already."""
+        pitches = []
+        for s in store.list_sources() if recordings is None else recordings:
             if s.get("voice_id") == voice_id and s["status"] == "ready":
                 chosen = s.get("speaker") or 0
-                lines = store.source_lines(s["id"]) or []
-                rows += [r for r in lines if r.get("speaker") in (None, chosen) and r["pitch"]]
-        if len(rows) >= 5:
-            return float(np.median([r["pitch"] for r in rows]))
-        others = [
-            t["median_f0"]
-            for t in store.list_targets()
-            if t.get("voice_id") == voice_id and t["id"] != but and t.get("median_f0")
-        ]
-        return float(np.median(others)) if len(others) >= 3 else None
+                pitches += [
+                    r["pitch"]
+                    for r in store.source_lines(s["id"]) or []
+                    if r.get("speaker") in (None, chosen) and r["pitch"]
+                ]
+        return float(np.median(pitches)) if len(pitches) >= 5 else None
+
+    def lines_pitch(lines: list[dict], but: str | None = None) -> float | None:
+        """The usual pitch of a voice's lines, from at least 3 of them without
+        `but`; None with fewer."""
+        pitches = [t["median_f0"] for t in lines if t["id"] != but and t.get("median_f0")]
+        return float(np.median(pitches)) if len(pitches) >= 3 else None
+
+    def typical_pitch(voice_id: str | None, but: str | None = None) -> float | None:
+        """The voice's usual pitch: from its recordings, else its other lines
+        (`but` is one to leave out)."""
+        if not voice_id:
+            return None
+        recorded = recorded_pitch(voice_id)
+        if recorded is not None:
+            return recorded
+        lines = [t for t in store.list_targets() if t.get("voice_id") == voice_id]
+        return lines_pitch(lines, but)
 
     def my_pitch(voice_id: str | None, own: float | None) -> float | None:
         """The usual pitch of whoever is practising a voice: the middle of
@@ -446,11 +560,9 @@ def create_app(
         return float(np.median(values)) if len(values) >= 3 else own
 
     def pitch_suspect(line: dict) -> bool:
-        """A line whose pitch sits far from its voice's usual: creaky voice, or
-        a pitch tracker off by an octave. Its pitch can't be trusted to score."""
-        usual = typical_pitch(line.get("voice_id"), but=line["id"])
-        f0 = line.get("median_f0")
-        return bool(usual and f0 and abs(12 * np.log2(f0 / usual)) > SUSPECT_SEMITONES)
+        """A line whose pitch sits far from its voice's usual (far_off): its pitch
+        can't be trusted to score."""
+        return far_off(line.get("median_f0"), typical_pitch(line.get("voice_id"), but=line["id"]))
 
     # --- LINES ---
 
@@ -512,18 +624,26 @@ def create_app(
                 422,
                 f"That clip is {seconds:.0f} s long — keep it under {MAX_SECONDS:.0f} s.",
             )
-        # 2. The recording it was cut from, if any.
+        # 2. The rest, on a worker thread.
+        return await run_in_threadpool(keep_line, original, name, source, line_start, voice)
+
+    def keep_line(original, name: str, source: str, line_start: float | None, voice: str) -> dict:
+        """Clean a clip and add it as a line (add_target); 422 if it can't be used."""
+        # 1. The recording it was cut from, if any.
         recording = None
         if source:
             try:
                 recording = store.source_meta(source)
             except NotFound:
                 recording = None  # deleted meanwhile; keep the clip anyway
-        # 3. Targets usually come from films or videos: take the voice out of any
+        # 2. Targets usually come from films or videos: take the voice out of any
         #    music or background first (clean.py), and score that.
-        cleaned = await analysed(await run_in_threadpool(clean.vocals, original))
-        timed = await run_in_threadpool(transcript.transcribe_timed, cleaned.y)
-        # 4. Whose it is, and keep it.
+        try:
+            cleaned = analyze(clean.vocals(original))
+        except AnalysisError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        timed = transcript.transcribe_timed(cleaned.y)
+        # 3. Whose it is, and keep it.
         owner = (recording and known_voice(recording.get("voice_id") or "")) or known_voice(voice)
         if owner is None:  # older clients named a clip after its voice
             owner = store.voice_for_line(name or "Untitled")
@@ -542,9 +662,8 @@ def create_app(
         return meta
 
     @app.patch("/api/targets/{target_id}")
-    async def edit_target(target_id: str, request: Request) -> dict:
+    def edit_target(target_id: str, body: JsonBody) -> dict:
         """Correct the line when the recogniser misheard the target."""
-        body = await request.json()
         text = str(body.get("line", "")).strip()[:500]
         return store.update_target(target_id, words=text.split())
 
@@ -621,18 +740,22 @@ def create_app(
     @app.post("/api/targets/{target_id}/takes", status_code=201)
     async def add_take(target_id: str, request: Request, focus: str = "") -> dict:
         """Score a take and say what to work on next (`focus` picks it by hand)."""
-        # 1. Read the take and the line at the one formant ceiling they share.
         take = await uploaded_voice(request)
-        ceiling = await run_in_threadpool(pair_ceiling, target_id, take.formant_ceiling)
-        target = await run_in_threadpool(steady_target, target_id, ceiling)
-        take = await run_in_threadpool(steadied, take, ceiling)
+        return await run_in_threadpool(score_take, target_id, take, focus)
+
+    def score_take(target_id: str, take: Voice, focus: str) -> dict:
+        """Score an analysed take against its line and keep it (add_take)."""
+        # 1. Read the take and the line at the one formant ceiling they share.
+        ceiling = pair_ceiling(target_id, take.formant_ceiling)
+        target = steady_target(target_id, ceiling)
+        take = steadied(take, ceiling)
         # 2. Score it against the line.
-        said, timed = await run_in_threadpool(target_words, target_id, target)
-        words = await run_in_threadpool(transcript.transcribe, take.y)
-        suspect = pitch_suspect(store.target_meta(target_id))
-        voice_id = store.target_meta(target_id).get("voice_id")
+        said, timed = target_words(target_id, target)
+        words = transcript.transcribe(take.y)
+        line = store.target_meta(target_id)
+        voice_id = line.get("voice_id")
         usual = (typical_pitch(voice_id), my_pitch(voice_id, take.median_f0))
-        result = await run_in_threadpool(compare, target, take, said, words, timed, suspect, usual)
+        result = compare(target, take, said, words, timed, pitch_suspect(line), usual)
         over_takes(result, store.take_records(target_id)[-2:])
         # 3. What to work on next, from this take and the ones before it.
         earlier = store.list_takes(target_id)
@@ -684,21 +807,25 @@ def create_app(
     async def drill(target_id: str, request: Request, word: int) -> dict:
         """An attempt at one word of the line, measured against that word, to
         train one part at a time. The attempt is kept, with its audio."""
+        y = await uploaded_audio(request)
+        return await run_in_threadpool(measure_attempt, target_id, y, word)
+
+    def measure_attempt(target_id: str, y: np.ndarray, word: int) -> dict:
+        """Measure an attempt at one word and keep it (drill)."""
         # A single word is too short to pick its own formant ceiling
         # dependably, so it's measured at the one your full takes on this
         # voice and the voice's lines settle on, as the line is: readings then
         # move only when your voice does.
-        ceiling = await run_in_threadpool(pair_ceiling, target_id)
-        target = await run_in_threadpool(steady_target, target_id, ceiling)
-        _, timed = await run_in_threadpool(target_words, target_id, target)
+        ceiling = pair_ceiling(target_id)
+        target = steady_target(target_id, ceiling)
+        _, timed = target_words(target_id, target)
         if not 0 <= word < len(timed):
             raise HTTPException(404, "That word isn't in the line.")
-        y = await uploaded_audio(request)
         try:
-            attempt = await run_in_threadpool(analyze, y, ceiling)
+            attempt = analyze(y, ceiling)
         except AnalysisError as exc:
             raise HTTPException(422, str(exc)) from exc
-        result = await run_in_threadpool(word_drill, target, timed[word], attempt)
+        result = word_drill(target, timed[word], attempt)
         result["ceiling"] = attempt.formant_ceiling
         # Kept, with its audio, so training builds up across sessions.
         record = result | {"word": word, "start": timed[word]["start"]}
@@ -735,8 +862,9 @@ def create_app(
             ext = "bin"  # FFmpeg reads the format from the contents anyway
         title = name.strip()[:80] or Path(filename).stem.strip()[:80] or "Untitled"
         meta, folder = store.new_source(title, status="uploading")
-        owner = known_voice(voice) or store.voice_named(title)
-        store.update_source(meta["id"], voice_id=owner["id"])
+        owner = known_voice(voice)
+        if owner:
+            store.update_source(meta["id"], voice_id=owner["id"])
         size = 0
         try:
             # Small writes, one per awaited chunk.
@@ -749,14 +877,16 @@ def create_app(
             if not size:
                 raise HTTPException(400, "No file received.")
         except BaseException:
-            store.delete_source(meta["id"])
+            await run_in_threadpool(store.delete_source, meta["id"])
             raise
-        return start_job(store.update_source(meta["id"], status="queued"))
+        # Named after the file only now, so an upload that fails leaves no empty voice.
+        owner = owner or store.voice_named(title)
+        meta = store.update_source(meta["id"], status="queued", voice_id=owner["id"])
+        return await run_in_threadpool(start_job, meta)
 
     @app.post("/api/sources/link", status_code=201)
-    async def add_link(request: Request) -> dict:
+    def add_link(body: JsonBody) -> dict:
         """A video page to download, such as a YouTube link."""
-        body = await request.json()
         url = str(body.get("url", "")).strip()
         if not sources.is_link(url):
             raise HTTPException(422, "Paste the whole link, starting with https://")
@@ -805,28 +935,32 @@ def create_app(
         for s in found:
             row = lines[s.pop("sample")]
             s["sample"] = {"start": row["start"], "end": row["end"], "text": row["text"]}
-        return meta | {"speakers": found, "speaker": meta.get("speaker") or 0}
+        again = meta["status"] == "failed" and sources.can_retry(store.source_dir(meta["id"]), meta)
+        return meta | {
+            "speakers": found,
+            "speaker": meta.get("speaker") or 0,
+            "can_retry": again,
+        }
 
     @app.patch("/api/sources/{source_id}")
-    async def edit_source(source_id: str, request: Request) -> dict:
+    def edit_source(source_id: str, body: JsonBody) -> dict:
         """Change a recording: `link`, the video it came from (for a file
         that was downloaded elsewhere), or `speaker`."""
         meta = store.source_meta(source_id)
-        body = await request.json()
         if "link" in body:
             url = str(body["link"]).strip()
             if not sources.is_link(url):
                 raise HTTPException(422, "Paste the whole link, starting with https://")
             try:
-                title, channel = await run_in_threadpool(sources.video_info, url)
+                title, channel = sources.video_info(url)
             except sources.SourceError as exc:
                 raise HTTPException(422, str(exc)) from exc
             meta = store.update_source(source_id, link=url, title=title, channel=channel)
             if "speaker" not in body:
                 return {"recording": recording_speakers(meta), "removed": 0, "added": []}
-        return await choose_speaker(meta, number(body, "speaker", meta.get("speaker") or 0))
+        return choose_speaker(meta, number(body, "speaker", meta.get("speaker") or 0))
 
-    async def choose_speaker(meta: dict, speaker: int) -> dict:
+    def choose_speaker(meta: dict, speaker: int) -> dict:
         """Which speaker of the recording its voice is of. Lines Echo picked
         from the old one, and never practised, are swapped for the new one's."""
         # 1. The speaker, if the recording has one by that number.
@@ -845,17 +979,16 @@ def create_app(
                 forget(line["id"])
                 removed += 1
         # 3. Pick the best lines again.
-        added = await run_in_threadpool(autopick.pick, store, meta["voice_id"])
+        added = autopick.pick(store, meta["voice_id"])
         return {"recording": recording_speakers(meta), "removed": removed, "added": added}
 
     @app.post("/api/sources/{source_id}/split", status_code=201)
-    async def split_speaker(source_id: str, request: Request) -> dict:
+    def split_speaker(source_id: str, body: JsonBody) -> dict:
         """Make one speaker of a recording into a voice of its own: a copy of
         the recording for the new voice, with that speaker chosen, and its best
         lines picked."""
         # 1. The speaker, and a voice for them.
         meta = store.source_meta(source_id)
-        body = await request.json()
         speaker = number(body, "speaker", 0)
         lines = store.source_lines(source_id) or []
         if speaker not in {r.get("speaker") for r in lines}:
@@ -888,7 +1021,7 @@ def create_app(
             **keep,
         )
         # 3. Pick the new voice's best lines.
-        added = await run_in_threadpool(autopick.pick, store, voice["id"])
+        added = autopick.pick(store, voice["id"])
         return {"voice": voice_card(store.voice_meta(voice["id"])), "added": added}
 
     @app.get("/api/sources/{source_id}/audio")
@@ -905,6 +1038,37 @@ def create_app(
         sf.write(buffer, y, SR, format="WAV", subtype="PCM_16")
         return Response(buffer.getvalue(), media_type="audio/wav")
 
+    @app.post("/api/sources/{source_id}/retry")
+    def retry_source(source_id: str) -> dict:
+        """Process a recording that failed again, from the start of the step it failed at."""
+        meta = store.source_meta(source_id)
+        if meta["status"] != "failed":
+            raise HTTPException(409, "That recording isn't waiting to be tried again.")
+        if not sources.can_retry(store.source_dir(source_id), meta):
+            raise HTTPException(409, "There's nothing left of that recording to try again.")
+        meta = store.update_source(
+            source_id,
+            status="queued",
+            error=None,
+            download_failed=False,
+            attempts=0,
+        )
+        return start_job(meta)
+
+    @app.post("/api/downloader/update")
+    def update_downloader() -> dict:
+        """Install the latest video downloader (yt-dlp); returns its version. Not while a
+        recording is processed: its job may be loading the files being replaced."""
+        if any(job.poll() is None for job in list(jobs.values())):
+            raise HTTPException(
+                409,
+                "Wait until the recording being processed is done, then update the downloader.",
+            )
+        try:
+            return {"version": sources.update_downloader()}
+        except sources.SourceError as exc:
+            raise HTTPException(502, str(exc)) from exc
+
     @app.delete("/api/sources/{source_id}")
     def delete_source(source_id: str) -> Response:
         """Delete a recording, stopping its job."""
@@ -913,48 +1077,43 @@ def create_app(
 
     def remove_source(source_id: str) -> None:
         """Stop the recording's job if it's ours, then delete the recording; 409
-        if another program is processing it or its files are still in use."""
-        folder = store.source_dir(source_id)
-        job = jobs.pop(source_id, None)
-        if job is not None and job.poll() is None:
-            # Our own CPU job; nothing is lost but this recording. A venv's
-            # python.exe on Windows is a launcher with the real interpreter as
-            # its child, so the whole tree has to go (/T), forced (/F).
-            if sys.platform == "win32":
-                kill = ["taskkill", "/F", "/T", "/PID", str(job.pid)]
-                subprocess.run(kill, capture_output=True, check=False)
-            else:
-                job.terminate()
-            try:
-                job.wait(timeout=10)
-            except subprocess.TimeoutExpired as exc:
-                jobs[source_id] = job  # still ours, still stopping
+        if another program is processing it (or its files are in use, InUse)."""
+        with job_lock:  # start_job looks at the same lock, and starts jobs
+            folder = store.source_dir(source_id)
+            job = jobs.pop(source_id, None)
+            if job is not None and job.poll() is None:
+                try:  # our own CPU job: nothing is lost but this recording
+                    end_job(job)
+                except subprocess.TimeoutExpired as exc:
+                    jobs[source_id] = job  # still ours, still stopping
+                    raise HTTPException(
+                        409,
+                        "That recording's processing is still stopping; try again in a moment.",
+                    ) from exc
+            if sources.job_running(folder):
                 raise HTTPException(
                     409,
-                    "That recording's processing is still stopping; try again in a moment.",
-                ) from exc
-        if sources.job_running(folder):
-            raise HTTPException(
-                409,
-                "Another program is still processing that recording; try again when it's done.",
-            )
-        try:
+                    "Another program is still processing that recording; try again when it's done.",
+                )
             store.delete_source(source_id)
-        except PermissionError as exc:
-            raise HTTPException(
-                409,
-                "That recording is still in use; try again in a moment.",
-            ) from exc
 
     # --- VOICES ---
     # A voice's lines and recordings are of one person.
 
-    def voice_lines(voice_id: str) -> list[dict]:
+    def voice_lines(
+        voice_id: str,
+        targets: list[dict] | None = None,
+        recordings: list[dict] | None = None,
+    ) -> list[dict]:
         """The voice's lines, oldest first, each saying whether its pitch can be
-        trusted (`pitch_suspect`)."""
-        lines = [t for t in store.list_targets() if t.get("voice_id") == voice_id]
+        trusted (`pitch_suspect`). `targets` and `recordings`: every line and
+        every recording, if they have been read already."""
+        every = store.list_targets() if targets is None else targets
+        lines = [t for t in every if t.get("voice_id") == voice_id]
+        recorded = recorded_pitch(voice_id, recordings) if lines else None
         for line in lines:
-            line["pitch_suspect"] = pitch_suspect(line)
+            usual = lines_pitch(lines, line["id"]) if recorded is None else recorded
+            line["pitch_suspect"] = far_off(line.get("median_f0"), usual)
         return lines
 
     def check_set(meta: dict, lines: list[dict]) -> list[str]:
@@ -965,17 +1124,22 @@ def create_app(
             return [line["id"] for line in lines if not line.get("pitch_suspect")][:CHECK_LINES]
         return [i for i in meta["check_lines"] if i in ids]
 
-    def voice_card(meta: dict) -> dict:
+    def voice_card(
+        meta: dict,
+        lines: list[dict] | None = None,
+        recordings: list[dict] | None = None,
+    ) -> dict:
         """The voice as the list of voices shows it: how many lines and
         recordings, its latest voice check's score and the one before, when it
-        was last practised, and the lines its voice check uses."""
-        lines = voice_lines(meta["id"])
+        was last practised, and the lines its voice check uses. `lines` (from
+        voice_lines) and `recordings` (every one) if they are at hand."""
+        recordings = store.list_sources() if recordings is None else recordings
+        lines = voice_lines(meta["id"], recordings=recordings) if lines is None else lines
         checks = store.list_checks(meta["id"])
-        recordings = sum(1 for s in store.list_sources() if s.get("voice_id") == meta["id"])
         practised = (line["last"] for line in lines if line.get("last"))
         return meta | {
             "line_count": len(lines),
-            "recording_count": recordings,
+            "recording_count": sum(1 for s in recordings if s.get("voice_id") == meta["id"]),
             "score": checks[-1]["average"] if checks else None,
             "previous": checks[-2]["average"] if len(checks) > 1 else None,
             "checked": checks[-1]["created"] if checks else None,
@@ -1034,13 +1198,17 @@ def create_app(
     @app.get("/api/voices")
     def list_voices() -> list[dict]:
         """Every voice as the list of voices shows it, oldest first."""
-        store.migrate()  # a link's voice is named once its title is known
-        return [voice_card(meta) for meta in store.list_voices()]
+        store.migrate()  # a link's voice is named, or joins another, once its video is known
+        targets, recordings = store.list_targets(), store.list_sources()
+        return [
+            voice_card(meta, voice_lines(meta["id"], targets, recordings), recordings)
+            for meta in store.list_voices()
+        ]
 
     @app.post("/api/voices", status_code=201)
-    async def add_voice(request: Request) -> dict:
+    def add_voice(body: JsonBody) -> dict:
         """A new voice, with no lines yet."""
-        name = str((await request.json()).get("name", "")).strip()[:80]
+        name = str(body.get("name", "")).strip()[:80]
         if not name:
             raise HTTPException(422, "Give the voice a name.")
         return voice_card(store.new_voice(name))
@@ -1053,10 +1221,12 @@ def create_app(
         # 1. A voice merged into another is shown as that one.
         meta = store.voice_meta(voice_id)
         if meta.get("merged_into"):  # its video turned out to be a channel that had a voice
+            store.migrate()  # with what was added to it meanwhile
             return get_voice(meta["merged_into"])
         # 2. Its lines, with the pitch and gender reading filled in for lines from before
         #    these were kept.
-        lines = voice_lines(voice_id)
+        every = store.list_sources()
+        lines = voice_lines(voice_id, recordings=every)
         for line in lines:
             if "median_f0" not in line or "gender" not in line:
                 clip = target_voice(line["id"])
@@ -1073,13 +1243,11 @@ def create_app(
             if line.get("gender") is not None and not line.get("pitch_suspect")
         ]
         recordings = [
-            recording_speakers(start_job(s))
-            for s in store.list_sources()
-            if s.get("voice_id") == voice_id
+            recording_speakers(start_job(s)) for s in every if s.get("voice_id") == voice_id
         ]
         checks = store.list_checks(voice_id)
         history = [{k: c[k] for k in ("id", "created", "average", "low", "high")} for c in checks]
-        return voice_card(meta) | {
+        return voice_card(meta, lines, every) | {
             "lines": lines,
             "suggestions": autopick.suggestions(store, voice_id),
             "recordings": recordings,
@@ -1105,9 +1273,8 @@ def create_app(
         return {"takes": takes, "drills": drills, "days": days}
 
     @app.patch("/api/voices/{voice_id}")
-    async def edit_voice(voice_id: str, request: Request) -> dict:
+    def edit_voice(voice_id: str, body: JsonBody) -> dict:
         """Rename the voice, or choose the lines its voice check uses."""
-        body = await request.json()
         fields = {}
         if "name" in body:
             name = str(body["name"]).strip()[:80]
@@ -1135,9 +1302,8 @@ def create_app(
         return Response(status_code=204)
 
     @app.post("/api/voices/{voice_id}/lines", status_code=201)
-    async def add_suggested_line(voice_id: str, request: Request) -> dict:
+    def add_suggested_line(voice_id: str, body: JsonBody) -> dict:
         """Add one line of one of the voice's recordings, as it is (no trim)."""
-        body = await request.json()
         recording = store.source_meta(str(body.get("source", "")))
         if recording.get("voice_id") != voice_id:
             raise HTTPException(422, "That recording belongs to another voice.")
@@ -1148,25 +1314,25 @@ def create_app(
         if row is None:
             raise HTTPException(404, "That line isn't in the recording.")
         try:
-            return await run_in_threadpool(autopick.add_from_recording, store, recording, row)
+            return autopick.add_from_recording(store, recording, row)
         except AnalysisError as exc:
             raise HTTPException(422, str(exc)) from exc
 
     @app.post("/api/voices/{voice_id}/autopick")
-    async def autopick_lines(voice_id: str, request: Request) -> dict:
+    def autopick_lines(voice_id: str, body: JsonBody) -> dict:
         """Add the best suggested lines until the voice has `want` (5; 1 to 12)."""
         store.voice_meta(voice_id)
-        want = max(1, min(12, number(await request.json(), "want", CHECK_LINES)))
-        return {"added": await run_in_threadpool(autopick.pick, store, voice_id, want)}
+        want = max(1, min(12, number(body, "want", CHECK_LINES)))
+        return {"added": autopick.pick(store, voice_id, want)}
 
     # --- VOICE CHECKS ---
 
     @app.post("/api/voices/{voice_id}/checks", status_code=201)
-    async def add_check(voice_id: str, request: Request) -> dict:
+    def add_check(voice_id: str, body: JsonBody) -> dict:
         """Record a voice check from one take on each of several lines."""
         store.voice_meta(voice_id)
         rows = []
-        for item in (await request.json()).get("takes", []):
+        for item in body.get("takes", []):
             line = store.target_meta(str(item.get("target", "")))
             if line.get("voice_id") != voice_id:
                 raise HTTPException(422, "That line belongs to another voice.")
@@ -1197,8 +1363,9 @@ def create_app(
 
     @app.get("/api/config")
     def config() -> dict:
-        """What the page needs to know: the sample rate to record at, and Echo's version."""
-        return {"sample_rate": SR, "version": __version__}
+        """What the page needs to know: the sample rate to record at, Echo's version, and
+        whether it is in the Windows app's window (`desktop`)."""
+        return {"sample_rate": SR, "version": __version__, "desktop": desktop}
 
     app.mount("/", StaticFiles(directory=STATIC, html=True), name="static")
     # Takes from before the scoring last changed are scored again in the background:

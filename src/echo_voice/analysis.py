@@ -67,7 +67,6 @@ class Voice:
     f0: np.ndarray  # Hz per frame, NaN where unvoiced
     formants: np.ndarray  # (3, frames) F1-F3 in Hz, NaN where unvoiced
     formant_ceiling: float  # Hz, the one this recording picks for itself (or was given)
-    mfcc: np.ndarray  # (12, frames), mean-normalised, energy dropped
     steady: np.ndarray | None = None  # F1-F3 tracked at the ceiling Resonance reads at (steadied)
     steady_ceiling: float | None = None  # Hz, the ceiling `steady` was tracked at
     # F1-F3 at other ceilings (at), and other readings worked out once (word_drill's words)
@@ -203,12 +202,8 @@ def analyze(y: np.ndarray, ceiling: float | None = None, trim: bool = True) -> V
     # 1. Check, trim and normalise the audio
     y = _prepare(y, trim)
 
-    # 2. MFCCs, which set the frame grid. Coefficient 0, the energy, is dropped.
-    #    Removing each coefficient's mean takes out most of the microphone and room
-    #    colouring, which would otherwise swamp a clip-vs-live comparison.
-    mfcc = librosa.feature.mfcc(y=y, sr=SR, n_mfcc=13, n_fft=N_FFT, hop_length=HOP, n_mels=40)[1:]
-    mfcc = mfcc - mfcc.mean(axis=1, keepdims=True)
-    times = librosa.frames_to_time(np.arange(mfcc.shape[1]), sr=SR, hop_length=HOP)
+    # 2. The frame grid: one frame every HOP samples, from the first
+    times = librosa.frames_to_time(np.arange(1 + len(y) // HOP), sr=SR, hop_length=HOP)
 
     # 3. Pitch
     snd = parselmouth.Sound(y.astype(np.float64), sampling_frequency=SR)
@@ -225,7 +220,6 @@ def analyze(y: np.ndarray, ceiling: float | None = None, trim: bool = True) -> V
         f0=f0,
         formants=formants,
         formant_ceiling=float(ceiling),
-        mfcc=mfcc,
     )
 
 

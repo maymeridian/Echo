@@ -28,9 +28,12 @@ Description: Splits a long recording into lines to pick from, transcribing it on
 
 from __future__ import annotations
 
+import importlib
+import importlib.metadata
 import json
 import os
 import re
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -39,7 +42,8 @@ import numpy as np
 import soundfile as sf
 
 from .analysis import HOP, PITCH_CEILING, PITCH_FLOOR, SR
-from .store import META_LOCK, _load, held
+from .models import ModelError
+from .store import META_LOCK, _load, _write, held, lock_file
 
 MAX_HOURS = 4  # the longest recording taken
 # The files in a recording's folder.
@@ -47,6 +51,13 @@ AUDIO = "audio.flac"  # the whole recording, 16 kHz mono
 LINES = "lines.json"  # the lines found in it
 META = "meta.json"  # its name, link and the job's status
 LOCK = "job.lock"  # held by the job working on it, for as long as it runs
+
+# Transcribing. Whisper's features for a whole recording are worked out at once, and take
+# far more memory than its audio: 2.0 GB for half an hour and 14 GB for 3.9 hours. So a long
+# recording is transcribed a piece at a time, each cut where the recording is quietest.
+PIECE = 20 * 60  # s; the longest piece
+CUT_SEARCH = 60  # s before a piece must end in which to look for a quiet place to cut
+CUT_STEP = 0.5  # s of sound whose level is compared there
 
 # Line splitting.
 PAUSE = 0.7  # s of silence that always ends a line
@@ -80,6 +91,10 @@ class SourceError(RuntimeError):
     """The recording can't be used; the message is safe to show the user."""
 
 
+class DownloadFailed(SourceError):
+    """The video downloader couldn't get a link, which an outdated yt-dlp also causes."""
+
+
 # --- GETTING THE AUDIO ---
 
 
@@ -87,6 +102,9 @@ MAX_DOWNLOAD_BYTES = 2 * 1024**3  # a long video's audio is a few hundred MB
 # YouTube needs a JavaScript runtime to unlock its formats; yt-dlp is told to use any of
 # these that's installed (its default is Deno only).
 JS_RUNTIMES = ("deno", "node", "bun", "quickjs")
+DOWNLOADER = "yt-dlp[default]"  # as pyproject.toml asks for it
+PIP_OPTIONS = ("--disable-pip-version-check", "--no-input", "--no-warn-script-location")
+UPDATE_SECONDS = 300  # longest an update of the downloader may take; it is about 5 MB
 
 
 def _yt_dlp():
@@ -94,9 +112,7 @@ def _yt_dlp():
     try:
         import yt_dlp
     except ImportError as exc:
-        raise SourceError(
-            'Links need yt-dlp: run  .venv\\Scripts\\pip install "yt-dlp[default]"'
-        ) from exc
+        raise DownloadFailed("The video downloader (yt-dlp) isn't installed.") from exc
     return yt_dlp
 
 
@@ -110,7 +126,7 @@ def download(url: str, folder: Path, progress=lambda share: None) -> tuple[Path,
     ffmpeg needed). Returns the file, the video's title and its channel.
 
     YouTube changes often and old yt-dlp versions stop working; when links
-    start failing, update it:  .venv\\Scripts\\pip install -U "yt-dlp[default]"
+    start failing, the page offers to update it (update_downloader).
     """
     yt_dlp = _yt_dlp()
 
@@ -124,6 +140,9 @@ def download(url: str, folder: Path, progress=lambda share: None) -> tuple[Path,
         "format": "bestaudio/best",
         "outtmpl": str(folder / "download.%(ext)s"),
         "noplaylist": True,
+        # A channel's page or a playlist is refused below: don't look up its videos first.
+        "extract_flat": "in_playlist",
+        "playlist_items": "1",
         "js_runtimes": {name: {} for name in JS_RUNTIMES},
         "quiet": True,
         "no_warnings": True,
@@ -136,7 +155,7 @@ def download(url: str, folder: Path, progress=lambda share: None) -> tuple[Path,
             # 1. Look at the page first: one video, not live, not too long.
             info = ydl.extract_info(url, download=False)
             if info.get("_type") == "playlist":
-                raise SourceError("That's a playlist; paste the link of one video.")
+                raise SourceError("That's a playlist or a channel; paste the link of one video.")
             live = info.get("live_status") in ("is_live", "is_upcoming", "post_live")
             if info.get("is_live") or live:
                 # A stream has no end to wait for, and its length isn't known.
@@ -149,10 +168,10 @@ def download(url: str, folder: Path, progress=lambda share: None) -> tuple[Path,
             info = ydl.process_ie_result(info, download=True)
     except yt_dlp.utils.DownloadError as exc:
         message = re.sub(r"^ERROR:\s*", "", str(exc)).strip()
-        raise SourceError(f"Couldn't download that: {message}") from exc
+        raise DownloadFailed(f"Couldn't download that: {message}") from exc
     files = [Path(d["filepath"]) for d in info.get("requested_downloads", []) if d.get("filepath")]
     if not files or not files[0].is_file():
-        raise SourceError("The download finished but no audio file appeared.")
+        raise DownloadFailed("The download finished but no audio file appeared.")
     channel = info.get("channel") or info.get("uploader")
     return files[0], (info.get("title") or url).strip(), channel.strip() if channel else None
 
@@ -174,6 +193,37 @@ def video_info(url: str) -> tuple[str, str | None]:
         raise SourceError(f"Couldn't read that link: {message}") from exc
     channel = info.get("channel") or info.get("uploader")
     return (info.get("title") or url).strip(), channel.strip() if channel else None
+
+
+def update_downloader() -> str:
+    """Install the latest yt-dlp into the Python this runs in; returns its version, or
+    raises a SourceError if that didn't work. Links use it from the next one on."""
+    # 1. Install it with pip, in a process of its own without a window.
+    command = [sys.executable, "-m", "pip", "install", "--upgrade", *PIP_OPTIONS, DOWNLOADER]
+    flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+    try:
+        done = subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            stdin=subprocess.DEVNULL,
+            timeout=UPDATE_SECONDS,
+            creationflags=flags,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise SourceError("The update took too long. Check the connection and try again.") from exc
+    if done.returncode:
+        print(done.stdout, done.stderr, sep="\n", file=sys.stderr, flush=True)
+        lines = [line for line in done.stderr.splitlines() if line.startswith("ERROR:")]
+        reason = lines[-1].removeprefix("ERROR:").strip() if lines else "pip failed"
+        raise SourceError(f"Couldn't update the downloader: {reason}")
+    # 2. Forget the old one, if this process has loaded it.
+    for name in [n for n in sys.modules if n.split(".")[0] in ("yt_dlp", "yt_dlp_ejs")]:
+        del sys.modules[name]
+    importlib.invalidate_caches()
+    return importlib.metadata.version("yt-dlp")
 
 
 def clean_title(title: str) -> str:
@@ -251,36 +301,49 @@ def read_audio(folder: Path, start: float = 0.0, end: float | None = None) -> np
 # --- WORDS AND LINES ---
 
 
+def pieces(y: np.ndarray) -> list[tuple[int, int]]:
+    """Where the recording's pieces start and end, in samples: none longer than PIECE, each
+    cut in the middle of the quietest moment of the minute before that. A recording no
+    longer than PIECE is one piece."""
+    step, search = int(CUT_STEP * SR), CUT_SEARCH * SR
+    cuts = [0]
+    while len(y) - cuts[-1] > PIECE * SR:
+        start = cuts[-1] + PIECE * SR - search
+        levels = np.square(y[start : start + search]).reshape(-1, step).mean(axis=1)
+        cuts.append(start + int(levels.argmin()) * step + step // 2)
+    return list(zip(cuts, [*cuts[1:], len(y)]))
+
+
 def transcribe_words(y: np.ndarray, progress=lambda share: None) -> list[dict]:
     """Every word with its start and end in seconds and Whisper's confidence."""
-    from faster_whisper import WhisperModel
+    from .line import TEMPERATURE, glue, load_model, normalise
 
-    from .line import MODEL, TEMPERATURE, glue, normalise
-
-    model = WhisperModel(MODEL, device="cpu", compute_type="int8", cpu_threads=4)
-    segments, _ = model.transcribe(
-        np.ascontiguousarray(y, dtype=np.float32),
-        language="en",
-        beam_size=5,
-        vad_filter=True,
-        condition_on_previous_text=False,
-        word_timestamps=True,
-        temperature=TEMPERATURE,
-    )
+    model = load_model(threads=4)
     words, duration = [], len(y) / SR
-    for segment in segments:
-        progress(min(1.0, segment.end / duration))
-        for w in segment.words or []:
-            text = w.word.strip()
-            if normalise(text) and w.end > w.start:
-                words.append(
-                    {
-                        "start": float(w.start),
-                        "end": float(w.end),
-                        "text": text,
-                        "p": float(w.probability),
-                    }
-                )
+    for first, last in pieces(y):
+        segments, _ = model.transcribe(
+            np.ascontiguousarray(y[first:last], dtype=np.float32),
+            language="en",
+            beam_size=5,
+            vad_filter=True,
+            condition_on_previous_text=False,
+            word_timestamps=True,
+            temperature=TEMPERATURE,
+        )
+        offset = first / SR
+        for segment in segments:
+            progress(min(1.0, (offset + segment.end) / duration))
+            for w in segment.words or []:
+                text = w.word.strip()
+                if normalise(text) and w.end > w.start:
+                    words.append(
+                        {
+                            "start": offset + float(w.start),
+                            "end": offset + float(w.end),
+                            "text": text,
+                            "p": float(w.probability),
+                        }
+                    )
     return glue(words)
 
 
@@ -610,20 +673,22 @@ def _lock(folder: Path):
     when the process ends, however it ends. None if another process has it."""
     # Kept open on purpose: the lock lasts as long as the handle.
     handle = open(folder / LOCK, "a+b")  # noqa: SIM115
-    try:
-        if sys.platform == "win32":
-            import msvcrt
+    if lock_file(handle):
+        return handle
+    handle.close()
+    return None
 
-            handle.seek(0)
-            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-        else:
-            import fcntl
 
-            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        handle.close()
-        return None
-    return handle
+def can_retry(folder: Path, meta: dict) -> bool:
+    """Is there something to process again: the audio, the upload, the file or the link?
+    Not when the upload or the copy it came from never finished (`incomplete`)."""
+    if meta.get("incomplete"):
+        return False
+    if (folder / AUDIO).is_file() or meta.get("link"):
+        return True
+    if meta.get("file"):
+        return Path(meta["file"]).is_file()
+    return any(folder.glob("upload.*"))
 
 
 def job_running(folder: Path) -> bool:
@@ -633,27 +698,6 @@ def job_running(folder: Path) -> bool:
         return True
     handle.close()  # closing releases the lock
     return False
-
-
-def _write_meta(folder: Path, meta: dict) -> None:
-    """Write the recording's meta.json whole."""
-    _write_whole(folder / META, json.dumps(meta, indent=2))
-
-
-def _write_whole(path: Path, text: str) -> None:
-    """Write a file whole or not at all: a job can be stopped at any moment
-    (the computer shuts down), and half a lines.json would fail every retry.
-    The swap is tried for up to a second (20 tries 50 ms apart)."""
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(text, "utf-8")
-    for attempt in range(20):
-        try:  # Windows refuses the replace while the server is reading the file
-            os.replace(tmp, path)
-            return
-        except PermissionError:
-            if attempt == 19:
-                raise
-            time.sleep(0.05)
 
 
 def _name_voice(folder: Path, meta: dict) -> None:
@@ -669,6 +713,8 @@ def _name_voice(folder: Path, meta: dict) -> None:
             voice = store.voice_meta(meta["voice_id"])
         except LookupError:
             return
+        if voice.get("merged_into"):  # by the job of another link added to the same voice
+            meta["voice_id"] = voice["merged_into"]
         if not voice.get("name_pending"):
             return
         channel = meta.get("channel")
@@ -697,7 +743,7 @@ def run(folder: Path, report=lambda step, share: None) -> int:
     """Process one source folder, keeping meta.json's status up to date.
     `report(step, share)` hears each status written. Returns 0 when done, or
     when another process is already on it, and 1 if the recording can't be
-    used (SourceError); any other error is raised once it's recorded."""
+    used (SourceError, ModelError); any other error is raised once it's recorded."""
     folder = Path(folder)
     lock = _lock(folder)
     if lock is None:
@@ -717,7 +763,7 @@ def run(folder: Path, report=lambda step, share: None) -> int:
             for key in synced.keys() - meta.keys():
                 current.pop(key, None)
             current |= {k: v for k, v in meta.items() if k not in synced or synced[k] != v}
-            _write_meta(folder, current)
+            _write(folder / META, json.dumps(current, indent=2))
         meta.clear()
         meta.update(current)
         synced = dict(current)
@@ -755,7 +801,12 @@ def run(folder: Path, report=lambda step, share: None) -> int:
                 path = next(folder.glob("upload.*"))
             status("reading", 0.0, force=True)
             tmp = folder / ("partial." + AUDIO)
-            meta["duration"] = round(decode(path, tmp, lambda s: status("reading", s)), 2)
+            try:
+                meta["duration"] = round(decode(path, tmp, lambda s: status("reading", s)), 2)
+            except SourceError:
+                if owned:  # it won't read another time either, and can be gigabytes
+                    path.unlink()
+                raise
             os.replace(tmp, folder / AUDIO)
             if owned:
                 path.unlink()
@@ -774,12 +825,12 @@ def run(folder: Path, report=lambda step, share: None) -> int:
         if rows is None:
             status("transcribing", 0.0, force=True)
             rows = find_lines(y, lambda s: status("transcribing", s))
-            _write_whole(folder / LINES, json.dumps(rows))
+            _write(folder / LINES, json.dumps(rows))
         # 3. Who speaks in each line.
         if any("speaker" not in r for r in rows):
             status("speakers", None, force=True)
             find_speakers(rows, embed_lines(y, rows))
-            _write_whole(folder / LINES, json.dumps(rows))
+            _write(folder / LINES, json.dumps(rows))
         # 4. What was found, and the voice it is for.
         meta.update(
             count=len(rows),
@@ -815,8 +866,9 @@ def run(folder: Path, report=lambda step, share: None) -> int:
         status("ready", None, force=True)
         return 0
     except Exception as exc:  # the job must always leave a status the page can show
-        known = isinstance(exc, SourceError)
+        known = isinstance(exc, (SourceError, ModelError))
         meta["error"] = str(exc) if known else f"Something went wrong: {exc!r}"
+        meta["download_failed"] = isinstance(exc, DownloadFailed)
         status("failed", None, force=True)
         if not known:
             raise

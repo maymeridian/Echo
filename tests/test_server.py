@@ -14,7 +14,7 @@ import numpy as np
 import pytest
 import soundfile as sf
 from fastapi.testclient import TestClient
-from synth import SR, voice
+from synth import SR, compilation, voice
 
 from echo_voice.server import create_app
 
@@ -124,6 +124,16 @@ def test_bad_audio_and_unknown_ids_are_reported(tmp_path):
     assert client.post("/api/targets/nope/takes", content=wav(voice())).status_code == 404
     too_long = client.post("/api/targets", content=wav(np.tile(voice(), 25)))  # about 45 s
     assert too_long.status_code == 422 and "keep it under" in too_long.json()["detail"]
+    # Silence, and music without a voice: what is left of them isn't scored against.
+    silence = client.post("/api/targets", content=wav(np.zeros(3 * SR)))
+    assert silence.status_code == 422 and "no sound" in silence.json()["detail"]
+    at = np.arange(3 * SR) / SR
+    chord = sum(0.2 * np.sin(2 * np.pi * hz * at) for hz in (220, 277, 330))
+    no_voice = client.post("/api/targets", content=wav(chord))
+    assert no_voice.status_code == 422 and "no voice" in no_voice.json()["detail"]
+    # A body that isn't a JSON object.
+    for body in (b"{", b"[]"):
+        assert client.post("/api/voices", content=body).status_code == 422
     # A path out of the data folder is only an unknown line.
     assert client.get("/api/targets/..%2F..%2Fx/audio").status_code == 404
 
@@ -133,8 +143,6 @@ def test_bad_audio_and_unknown_ids_are_reported(tmp_path):
 
 def test_a_long_recording_is_split_into_lines_by_a_background_job(tmp_path):
     """A long recording is split into lines in the background, and its voice gets the best."""
-    from synth import compilation
-
     # 1. Upload four lines by bdl and one by slt, and wait for the job.
     client = TestClient(create_app(tmp_path))
     meta = client.post(
@@ -193,6 +201,30 @@ def test_a_long_recording_is_split_into_lines_by_a_background_job(tmp_path):
     # 6. Delete the recording.
     assert client.delete(f"/api/sources/{meta['id']}").status_code == 204
     assert client.get("/api/sources").json() == []
+
+
+def test_no_more_than_two_recordings_are_processed_at_once(tmp_path):
+    """A third recording waits until one of the first two is done, and an upload that fails
+    leaves neither a recording nor a voice."""
+    # 1. An empty upload for a voice of its own.
+    client = TestClient(create_app(tmp_path))
+    assert client.post("/api/sources", params={"name": "Empty"}, content=b"").status_code == 400
+    assert client.get("/api/voices").json() == [] and client.get("/api/sources").json() == []
+
+    # 2. Three recordings at once.
+    clip = wav(compilation(("bdl_arctic_a0001",)))
+    ids = [
+        client.post("/api/sources", params={"name": f"R{i}"}, content=clip).json()["id"]
+        for i in range(3)
+    ]
+    time.sleep(1)
+    logs = [(tmp_path / "sources" / i / "job.log").exists() for i in ids]
+    assert logs == [True, True, False]
+    assert client.get(f"/api/sources/{ids[2]}").json()["status"] == "queued"
+
+    # 3. Asking after them, as the page does, starts the third when there is room.
+    for i in ids:
+        wait_ready(client, i)
 
 
 def test_bad_links_and_unknown_recordings_are_reported(tmp_path):
@@ -398,8 +430,6 @@ def test_lines_and_recordings_from_before_voices_get_one(tmp_path):
 
 def test_a_recording_with_two_speakers_can_be_either_voice(tmp_path):
     """A recording with two speakers can be either one's voice, or give each a voice."""
-    from synth import compilation
-
     # 1. Four lines by bdl, then three by slt.
     client = TestClient(create_app(tmp_path))
     voice_id = client.post("/api/voices", json={"name": "Two"}).json()["id"]
@@ -446,8 +476,6 @@ def test_a_pasted_link_makes_a_voice_named_after_the_video(tmp_path):
     import socketserver
     import threading
 
-    from synth import compilation
-
     from echo_voice.scoring import CHECK_LINES
 
     # 1. A compilation served over HTTP, to paste a link to.
@@ -493,6 +521,85 @@ def test_a_pasted_link_makes_a_voice_named_after_the_video(tmp_path):
         assert topped_up["line_count"] == CHECK_LINES
     finally:
         web.shutdown()
+
+
+def test_a_recording_that_failed_can_be_processed_again(tmp_path):
+    """A recording marked failed is processed again on request, if there is anything left of it."""
+    from echo_voice.store import Store
+
+    # 1. An upload that kept failing, and one that never finished arriving.
+    store = Store(tmp_path)
+    kept, folder = store.new_source("Kept", status="queued")
+    (folder / "upload.wav").write_bytes(wav(compilation()))
+    store.update_source(kept["id"], attempts=3, voice_id=store.new_voice("Kept")["id"])
+    partial, folder = store.new_source("Partial", status="uploading")
+    (folder / "upload.wav").write_bytes(b"RIFF")
+    client = TestClient(create_app(tmp_path))
+    listed = {s["name"]: s for s in client.get("/api/sources").json()}
+    assert listed["Kept"]["status"] == listed["Partial"]["status"] == "failed"
+    page = client.get(f"/api/voices/{listed['Kept']['voice_id']}").json()
+    assert page["recordings"][0]["can_retry"] and not page["recordings"][0].get("download_failed")
+
+    # 2. The first is processed from its upload; there is nothing to do for the second.
+    again = client.post(f"/api/sources/{kept['id']}/retry").json()
+    assert again["error"] is None and again["attempts"] == 1
+    assert client.post(f"/api/sources/{kept['id']}/retry").status_code == 409  # under way
+    assert client.post(f"/api/sources/{partial['id']}/retry").status_code == 409
+    assert wait_ready(client, kept["id"])["count"] > 0
+
+
+def test_closing_the_app_stops_its_jobs_and_the_next_start_carries_on(tmp_path):
+    """Jobs stopped with the app give back the attempt they used, however often that happens,
+    and no job starts while it closes."""
+    from echo_voice import sources
+    from echo_voice.server import JOB_ATTEMPTS
+
+    # 1. Closed more often than a job may fail, each time while the job runs.
+    app = create_app(tmp_path)
+    client = TestClient(app)
+    source = client.post(
+        "/api/sources", params={"filename": "long.wav"}, content=wav(compilation())
+    ).json()
+    folder = tmp_path / "sources" / source["id"]
+    for _ in range(JOB_ATTEMPTS + 1):
+        app.state.stop_jobs()
+        assert not sources.job_running(folder)
+        meta = client.get(f"/api/sources/{source['id']}").json()  # a poll starts nothing now
+        assert meta["attempts"] == 0 and meta["status"] not in ("ready", "failed")
+        assert not sources.job_running(folder)
+        app = create_app(tmp_path)
+        client = TestClient(app)
+
+    # 2. Left alone, it finishes.
+    assert wait_ready(client, source["id"])["count"] > 0
+
+
+def test_the_downloader_is_updated_from_the_page(tmp_path, monkeypatch):
+    """Updating the downloader runs pip in Echo's own Python, and a failure says why."""
+    import subprocess
+    import sys
+
+    from echo_voice import sources
+
+    ran = []
+
+    def pip(command, **options):
+        """Stand in for pip: succeed the first time, then fail as it does offline."""
+        ran.append(command)
+        failed = len(ran) > 1
+        error = "WARNING: retrying\nERROR: No matching distribution found\n" if failed else ""
+        return subprocess.CompletedProcess(command, int(failed), "", error)
+
+    monkeypatch.setattr(sources.subprocess, "run", pip)
+    client = TestClient(create_app(tmp_path))
+    done = client.post("/api/downloader/update")
+    assert done.status_code == 200 and done.json()["version"]
+    assert ran[0][:4] == [sys.executable, "-m", "pip", "install"] and "yt-dlp[default]" in ran[0]
+    failed = client.post("/api/downloader/update")
+    assert failed.status_code == 502
+    assert failed.json()["detail"] == (
+        "Couldn't update the downloader: No matching distribution found"
+    )
 
 
 # --- THE TRAINER, AND THE FORMANT CEILING ---
