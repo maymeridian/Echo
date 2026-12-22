@@ -57,7 +57,10 @@ Name: "{autoprograms}\Echo"; Filename: "{app}\Echo.exe"; AppUserModelID: "{#AppI
 Name: "{autodesktop}\Echo"; Filename: "{app}\Echo.exe"; AppUserModelID: "{#AppId}"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\Echo.exe"; Description: "Open Echo"; Flags: nowait postinstall skipifsilent
+; Opened by Explorer, as from the Start menu. Opened by Setup, Echo would take over the settings
+; of the program Setup was opened from, and Firefox's make Windows load the DLLs in System32
+; before those that come with a program.
+Filename: "{win}\explorer.exe"; Parameters: """{app}\Echo.exe"""; Description: "Open Echo"; Flags: nowait postinstall skipifsilent
 
 [UninstallDelete]
 Type: filesandordirs; Name: "{app}\python"

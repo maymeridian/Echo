@@ -2,6 +2,15 @@
 
 This file lists the changes in each release of Echo, newest first.
 
+## 1.3.1 (2026-12-22)
+
+- A recording no longer fails with "Processing kept stopping before it
+  finished" when Echo is opened from its installer and the installer was
+  opened from Firefox. Windows then gave Echo the older ONNX Runtime that
+  Windows 11 includes, instead of the one installed with Echo, and the
+  separation of the voice from music crashed. Echo now always loads its own.
+  A recording that failed this way is processed with **Try again**.
+
 ## 1.3.0 (2026-12-22)
 
 A recording can now have several people in it. Echo works out who says each

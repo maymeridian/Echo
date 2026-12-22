@@ -19,8 +19,12 @@ Description: Separates the voice from music and background in a target clip.
 
 from __future__ import annotations
 
+import ctypes
+import importlib.util
 import os
+import sys
 import threading
+from pathlib import Path
 
 import librosa
 import numpy as np
@@ -45,10 +49,27 @@ LEAST_VOICE = 0.05
 _lock = threading.Lock()  # one clip is separated at a time
 
 
+def _sherpa_onnx():
+    """The sherpa_onnx library, running on the ONNX Runtime it was built for.
+
+    Windows 11 has an older onnxruntime.dll of its own in System32, which the library crashes
+    with. Windows normally takes the one beside the library, but a program can prefer
+    System32, and passes that on to those it starts: Firefox does, so Echo had it when it was
+    opened from an installer that Firefox had opened. A file loaded by its path isn't looked
+    for, and the library then uses the one that is already loaded."""
+    if sys.platform == "win32":
+        package = Path(importlib.util.find_spec("sherpa_onnx").origin).parent
+        runtime = package / "lib" / "onnxruntime.dll"
+        if runtime.is_file():
+            ctypes.WinDLL(str(runtime))
+    import sherpa_onnx
+
+    return sherpa_onnx
+
+
 def _load_separator():
     """The separation model, downloaded the first time."""
-    import sherpa_onnx as so
-
+    so = _sherpa_onnx()
     path = fetch(MODEL_NAME, MODEL_URL, MODEL_SHA256S, "the vocal separation model, 67 MB")
     threads = max(1, min(4, (os.cpu_count() or 2) // 2))  # half the cores, 1 to 4
     config = so.OfflineSourceSeparationConfig(

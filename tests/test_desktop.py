@@ -68,6 +68,33 @@ def test_the_engine_scores_a_take_and_stops_with_the_window(engine, tmp_path):
     assert process.stdout.read() == b""  # nothing to put in the log
 
 
+# What Firefox does: it has Windows load the DLLs in System32 before those that come with a
+# program, which holds for the programs it starts, and for those they start.
+LIKE_FIREFOX = """
+import ctypes, subprocess, sys
+IMAGE_LOAD, PREFER = 10, ctypes.c_uint32(4)  # ProcessImageLoadPolicy, PreferSystem32Images
+assert ctypes.windll.kernel32.SetProcessMitigationPolicy(IMAGE_LOAD, ctypes.byref(PREFER), 4)
+sys.exit(subprocess.run([sys.executable, "-c", *sys.argv[1:]]).returncode)
+"""
+SEPARATE = """
+import sys
+from echo_voice.analysis import load
+from echo_voice.clean import vocals
+print(len(vocals(load(sys.argv[1]))))
+"""
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="only Windows has the setting")
+def test_a_clip_is_separated_when_echo_is_opened_through_firefox():
+    """The separator gets the onnxruntime.dll that comes with it, not the older one in
+    Windows 11's System32, which it crashes with."""
+    clip = str(ARCTIC / "bdl_arctic_a0001.wav")
+    run = [sys.executable, "-c", LIKE_FIREFOX, SEPARATE, clip]
+    done = subprocess.run(run, capture_output=True, text=True, timeout=120)
+    assert done.returncode == 0, done.stderr
+    assert int(done.stdout) > 0
+
+
 def test_the_data_folder_is_the_apps_unless_one_is_chosen(monkeypatch, tmp_path):
     """Voices and takes go to ECHO_DATA, else to Echo's folder in the local application data."""
     from echo_voice.desktop import data_dir
