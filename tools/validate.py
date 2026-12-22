@@ -40,15 +40,23 @@ Description: Checks each measurement against data with known answers, one comman
                music (six public-domain/CC0 recordings from Wikimedia Commons, plus a synthetic
                drum-and-bass loop) at 0, 5 and 10 dB, then scored raw, after vocal separation,
                and after two speech denoisers, against the clean original.
-             - python tools/validate.py other-voice --vcc cache/vcc2018
-               The "other voice" tag on lines split from a long recording (sources.py): for
-               each VCC2018 speaker, 30 of their sentences mixed with 8 by three others, all
-               from the same studio, run through the job; three rounds of fresh random picks.
-             - python tools/validate.py speakers --vcc cache/vcc2018
-               Finding the speakers in a recording (sources.find_speakers): mixes of 1 to 4
-               VCC2018 speakers, how often the count is right and how many lines go to the
-               right speaker, at several thresholds. With --voxceleb cache/voxceleb1, the same
-               test on VoxCeleb1 interviews too.
+             - python tools/validate.py words --recordings cache/podcasts
+               The words heard in long recordings (recognise.py) against their transcripts:
+               recordings in audio/ with what is said in text/<name>.txt, both under
+               --recordings, for the recogniser in use and Whisper base.en. The podcasts of
+               Rev16, the TED talks of TED-LIUM and the monologues of Meanwhile come this way:
+               https://huggingface.co/distil-whisper
+             - python tools/validate.py word-times --ami cache/ami
+               When each word is said, for both recognisers, against the AMI meetings' word
+               times, which come from fitting the manual transcripts to the sound
+               (ami_public_manual_1.6.2.zip beside the headset mixes in audio/).
+               Download: https://groups.inf.ed.ac.uk/ami/download/ (CC BY 4.0).
+             - python tools/validate.py speakers --recordings cache/meetings
+               Who says each line of a recording of several people (speakers.py): recordings in
+               audio/ with who speaks when in rttm/, both under --recordings. How many lines go
+               to the right person, how many of the people are found, and whether the suggested
+               lines are one person's. RTTM labels exist for MSDWild (videos), AVA-AVD (films)
+               and the AMI meetings, among others.
 '''
 
 from __future__ import annotations
@@ -63,17 +71,9 @@ import numpy as np
 import parselmouth
 
 from echo_voice.analysis import SR, load
+from echo_voice.priority import lower_priority
 
 # --- SHARED HELPERS ---
-
-
-def _low_priority():
-    """Pool initializer: run workers below normal priority on Windows (0x4000 is
-    BELOW_NORMAL_PRIORITY_CLASS), so a long check leaves the machine usable."""
-    if sys.platform == "win32":
-        import ctypes
-
-        ctypes.windll.kernel32.SetPriorityClass(ctypes.windll.kernel32.GetCurrentProcess(), 0x4000)
 
 
 # --- PITCH ---
@@ -1115,18 +1115,19 @@ def validate_line(ravdess: Path, workers: int) -> None:
     import random
 
     from echo_voice.line import compare_words
+    from echo_voice.recognise import MODEL_FOLDER
 
-    # 1. Every file's words, cached in ravdess_transcripts.json (saved back every 200 files);
+    # 1. Every file's words, cached under the recogniser's name (saved back every 200 files);
     # 300 files are also heard cut short.
     files = sorted(str(f) for f in ravdess.glob("Actor_*/03-01-*.wav"))
     rng = random.Random(0)
     cut = set(rng.sample(files, 300))
-    cache = ravdess.parent / "ravdess_transcripts.json"
+    cache = ravdess.parent / f"ravdess_{MODEL_FOLDER}.json"
     words = json.loads(cache.read_text("utf-8")) if cache.exists() else {}
     todo = [(f, f in cut) for f in files if f not in words]
     if todo:
         print(f"transcribing {len(todo)} files...", file=sys.stderr)
-        with ProcessPoolExecutor(workers, initializer=_low_priority) as pool:
+        with ProcessPoolExecutor(workers, initializer=lower_priority) as pool:
             for i, (path, out) in enumerate(pool.map(_transcribe_job, todo, chunksize=8), 1):
                 words[path] = out
                 if i % 200 == 0:
@@ -1337,7 +1338,7 @@ def validate_cleaning(music_dir: Path, workers: int) -> None:
             items.append((f, rng.choice(music), snr, rng.randrange(10**6)))
     out_path = cache / "cleaning_results.json"
     print(f"{len(files)} sentences, {len(items)} versions to clean and score...", file=sys.stderr)
-    with ProcessPoolExecutor(workers, initializer=_low_priority) as pool:
+    with ProcessPoolExecutor(workers, initializer=lower_priority) as pool:
         rows = list(pool.map(_cleaning_job, items))
     out_path.write_text(json.dumps(rows), "utf-8")
 
@@ -1367,267 +1368,264 @@ def validate_cleaning(music_dir: Path, workers: int) -> None:
             )
 
 
-# --- SPLITTING LONG RECORDINGS: THE "OTHER VOICE" TAG ---
+# --- SPLITTING LONG RECORDINGS: THE WORDS, AND WHEN EACH IS SAID ---
+
+HEARD = 300  # s of each recording that is transcribed
+FAR = 0.7  # s; a word said further than this from the one it is compared with is another
+AMI_SPAN = (300, 420)  # s of each meeting whose word times are compared
 
 
-def _other_voice_job(item):
-    """One simulated recording: 30 sentences by the main speaker, 3 each by two others of the
-    same sex and 2 by one of the other sex, shuffled, 1.2 s apart. Returns, for each line the
-    job found that falls within one sentence and has a same_voice: (by the main speaker, same
-    sex as them, its same_voice)."""
-    _low_priority()
-    import random
+def _whisper_words(y: np.ndarray) -> list[dict]:
+    """What Whisper base.en hears in a recording, as `recognise.words` gives it."""
+    from echo_voice.sounds import load_model
 
-    from echo_voice import sources
+    segments, _ = load_model(threads=4).transcribe(
+        np.ascontiguousarray(y, dtype=np.float32),
+        language="en",
+        beam_size=5,
+        vad_filter=True,
+        condition_on_previous_text=False,
+        word_timestamps=True,
+        temperature=0.0,
+    )
+    words = [w for segment in segments for w in segment.words or []]
+    return [{"text": w.word.strip(), "start": w.start, "end": w.end} for w in words]
 
-    # 1. The plan, and the recording, each sentence scaled to a 0.5 peak.
-    main_speaker, files, sexes, seed = item
-    rng = random.Random(seed)
-    names = sorted(files)
-    same = [n for n in names if n != main_speaker and sexes[n] == sexes[main_speaker]]
-    other = [n for n in names if sexes[n] != sexes[main_speaker]]
-    plan = [(main_speaker, f) for f in rng.sample(files[main_speaker], 30)]
-    for n in rng.sample(same, 2):
-        plan += [(n, f) for f in rng.sample(files[n], 3)]
-    n = rng.choice(other)
-    plan += [(n, f) for f in rng.sample(files[n], 2)]
-    rng.shuffle(plan)
-    parts, marks, t = [], [], 0.0
-    gap = np.zeros(int(1.2 * SR), np.float32)
-    for who, f in plan:
-        y = load(f)
-        y = 0.5 * y / max(1e-6, float(np.abs(y).max()))
-        marks.append((t, t + len(y) / SR, who))
-        parts += [y, gap]
-        t += (len(y) + len(gap)) / SR
-    y = np.concatenate(parts)
 
-    # 2. The job's lines, each matched to the sentence its middle falls in (0.3 s either side).
+def _recognisers() -> dict:
+    """The recognisers compared, by name: the one in use, and the one before it."""
+    from echo_voice import recognise
+
+    return {
+        "Parakeet TDT-CTC 110M (used)": recognise.words,
+        "Whisper base.en": _whisper_words,
+    }
+
+
+def _wrong_words(said: list[str], heard: list[str]) -> tuple[int, int]:
+    """The fewest words to change, leave out or add to turn what was heard into the start of
+    what was said, and how many words of it that start has. The transcript covers the whole
+    recording, of which only the first HEARD seconds were heard."""
+    numbers = {word: i for i, word in enumerate(dict.fromkeys(said + heard))}
+    target = np.array([numbers[word] for word in said])
+    steps = np.arange(len(said) + 1)
+    cost = steps.copy()
+    for i, word in enumerate(heard, 1):
+        # Each word of the target is matched or changed, or the one heard was added.
+        new = np.concatenate([[i], np.minimum(cost[:-1] + (target != numbers[word]), cost[1:] + 1)])
+        cost = np.minimum.accumulate(new - steps) + steps  # or words of the target are missing
+    covered = int(cost.argmin())
+    return int(cost[covered]), covered
+
+
+def _words_job(item: tuple[str, Path, Path]) -> tuple[str, int, int, float]:
+    """One recording through one recogniser: its name, the wrong words, the words said, and the
+    CPU seconds it took for each second of sound."""
+    import time
+
+    from echo_voice.line import normalise, spoken
+
+    def plain(words) -> list[str]:
+        """Words as they are compared: as spoken, since only one recogniser writes digits."""
+        return [n for word in words for said in spoken(word) if (n := normalise(said))]
+
+    name, audio, text = item
+    y = load(audio)[: HEARD * SR]
+    began = time.process_time()
+    heard = _recognisers()[name](y)
+    spent = (time.process_time() - began) / (len(y) / SR)
+    said = plain(text.read_text(encoding="utf-8").split())
+    wrong, words = _wrong_words(said, plain(w["text"] for w in heard))
+    return name, wrong, words, spent
+
+
+def validate_words(folder: Path, workers: int) -> None:
+    """Wrong words, of the first HEARD seconds of every recording in `folder` that has a
+    transcript: audio/<name>.* with text/<name>.txt beside it."""
+    items = []
+    for name in _recognisers():
+        for audio in sorted((folder / "audio").iterdir()):
+            text = folder / "text" / f"{audio.stem}.txt"
+            if text.is_file():
+                items.append((name, audio, text))
+    totals = defaultdict(list)
+    with ProcessPoolExecutor(min(workers, 3), initializer=lower_priority) as pool:
+        for name, *counts in pool.map(_words_job, items):
+            totals[name].append(counts)
+    for name, rows in totals.items():
+        wrong, said, spent = np.array(rows).T
+        print(
+            f"{name:30s} {len(rows)} recordings, {said.sum():.0f} words: "
+            f"{wrong.sum() / said.sum():.1%} wrong, {spent.mean():.2f} s of CPU per second"
+        )
+
+
+def _said_in(annotations: Path, meeting: str) -> list[tuple[str, float, float]]:
+    """Every word said in an AMI meeting, with its start and end, from the corpus's manual
+    annotations."""
+    import xml.etree.ElementTree as ET
+    import zipfile
+
+    from echo_voice.line import normalise
+
     out = []
-    for row in sources.measure(y, sources.split_lines(sources.transcribe_words(y))):
-        middle = (row["start"] + row["end"]) / 2
-        who = next((w for a, b, w in marks if a - 0.3 <= middle <= b + 0.3), None)
-        if who is not None and row["same_voice"] is not None:  # skip lines run across two sentences
-            out.append((who == main_speaker, sexes[who] == sexes[main_speaker], row["same_voice"]))
+    with zipfile.ZipFile(annotations) as z:
+        for name in z.namelist():
+            if name.startswith(f"words/{meeting}."):
+                for w in ET.fromstring(z.read(name)):
+                    if w.tag == "w" and w.get("starttime") and w.get("endtime"):
+                        if word := normalise(w.text or ""):
+                            out.append((word, float(w.get("starttime")), float(w.get("endtime"))))
     return out
 
 
-def validate_other_voice(vcc: Path, rounds: int, workers: int) -> None:
-    """How the "other voice" tag splits main-speaker lines from others' at several cosine
-    thresholds, over `rounds` recordings per VCC2018 speaker."""
-    from echo_voice.sources import OTHER_VOICE
+def _word_times_job(item: tuple[str, Path, Path]) -> tuple[str, int, list[tuple[float, float]]]:
+    """One stretch of a meeting through one recogniser: its name, the words said, and for each
+    word heard that was said, how far off its start and its end are, in seconds."""
+    from echo_voice.line import normalise
 
-    files = {}
-    for folder in ("vcc2018_evaluation", "vcc2018_reference"):
-        for d in sorted((vcc / folder).iterdir()):
-            if d.is_dir():
-                files.setdefault(d.name, []).extend(sorted(d.glob("*.wav")))
-    sexes = {n: n[5] for n in files}  # VCC2SF1 -> F
-    items = [
-        (n, files, sexes, 100 * r + i) for r in range(rounds) for i, n in enumerate(sorted(files))
-    ]
-    with ProcessPoolExecutor(min(workers, 4), initializer=_low_priority) as pool:
-        rows = [r for result in pool.map(_other_voice_job, items) for r in result]
-    main = np.array([s for is_main, _, s in rows if is_main])
-    others = np.array([s for is_main, _, s in rows if not is_main])
-    same_sex = np.array([s for is_main, same, s in rows if not is_main and same])
-    print(
-        f"{len(items)} recordings: {len(main)} main-speaker lines, "
-        f"{len(others)} by others ({len(same_sex)} same sex)"
-    )
-    print(f"lowest main-speaker line {main.min():.2f}; highest other {others.max():.2f}")
-    for threshold in (0.3, 0.35, 0.4, 0.45, 0.5):
-        mark = "  <- used" if threshold == OTHER_VOICE else ""
-        print(
-            f"cosine < {threshold}: main lines tagged {np.mean(main < threshold):.1%}, "
-            f"others {np.mean(others < threshold):.1%}"
-            f" (same sex {np.mean(same_sex < threshold):.1%}){mark}"
-        )
+    name, audio, annotations = item
+    first, last = AMI_SPAN
+    y = load(audio)[first * SR : last * SR]
+    said = [w for w in _said_in(annotations, audio.name.split(".")[0]) if first <= w[1] < last]
+    off, taken = [], set()
+    for heard in _recognisers()[name](y):
+        word, start = normalise(heard["text"]), first + heard["start"]
+        near = [
+            (abs(w[1] - start), i)
+            for i, w in enumerate(said)
+            if i not in taken and w[0] == word and abs(w[1] - start) < FAR
+        ]
+        if near:
+            _, i = min(near)
+            taken.add(i)
+            off.append((start - said[i][1], first + heard["end"] - said[i][2]))
+    return name, len(said), off
 
 
-# --- SPLITTING LONG RECORDINGS: HOW MANY SPEAKERS, AND WHO SAID WHAT ---
+def validate_word_times(ami: Path, workers: int) -> None:
+    """How far each recogniser's word times are from those of the AMI meetings, for the words
+    it hears: `ami` holds ami_public_manual_1.6.2.zip and, in audio/, the headset mixes."""
+    annotations = ami / "ami_public_manual_1.6.2.zip"
+    recordings = sorted((ami / "audio").iterdir())
+    items = [(name, audio, annotations) for name in _recognisers() for audio in recordings]
+    said, off = defaultdict(int), defaultdict(list)
+    with ProcessPoolExecutor(min(workers, 3), initializer=lower_priority) as pool:
+        for name, words, times in pool.map(_word_times_job, items):
+            said[name] += words
+            off[name] += times
+    for name, times in off.items():
+        starts, ends = np.array(times).T
+        print(f"{name}: {len(times)} of {said[name]} words heard ({len(times) / said[name]:.0%})")
+        for edge, x in (("starts", starts * 1000), ("ends", ends * 1000)):
+            print(
+                f"  {edge:6s} {np.abs(x).mean():.0f} ms off on average "
+                f"(median {np.median(x):+.0f} ms), {np.mean(np.abs(x) > 200):.0%} over 200 ms"
+            )
 
 
-def _embed_file(path):
-    """A file's speaker embedding and its length in seconds: (path, embedding, seconds)."""
-    _low_priority()
-    from echo_voice import identity
+# --- SPLITTING LONG RECORDINGS: WHO SAYS EACH LINE ---
 
-    y = load(path)
-    return str(path), identity.embed(y), len(y) / SR
-
-
-def _who_is_who(rows: list[dict], found: list[dict]) -> dict:
-    """Each found speaker matched to the real one most of its lines belong to."""
-    truth = {}
-    for s in found:
-        names = [r["who"] for r in rows if r["speaker"] == s["speaker"]]
-        truth[s["speaker"]] = max(dict.fromkeys(names), key=names.count)
-    return truth
+LABEL_STEP = 0.01  # s; who is speaking is looked up this often
+SHORT_LINE = 0.3  # s of labelled speech a line needs before it is judged
+ENOUGH_SPEECH = 15.0  # s somebody has to talk in a recording to count as one of its people
+CLEAN_LINE = 0.9  # share of a suggested line that has to be one person alone
 
 
-def validate_speakers(vcc: Path, workers: int, trials: int = 60) -> None:
-    """Recordings of 1 to 4 VCC2018 speakers (all from one studio): a main
-    speaker with 20 sentences and the others with 4 to 12 each, shuffled. Each
-    sentence stands for one line. Reported per threshold: how often the number
-    of speakers found is right, and how many lines go to the right speaker
-    (after matching found speakers to real ones), to the wrong one, or to none."""
-    import random
-
-    from echo_voice.sources import SPEAKER_SIMILARITY, find_speakers
-
-    # 1. Every sentence's embedding.
-    files = {}
-    for folder in ("vcc2018_evaluation", "vcc2018_reference"):
-        for d in sorted((vcc / folder).iterdir()):
-            if d.is_dir():
-                files[d.name] = sorted(d.glob("*.wav"))
-    paths = [p for ps in files.values() for p in ps]
-    with ProcessPoolExecutor(min(workers, 4), initializer=_low_priority) as pool:
-        done = {p: (e, s) for p, e, s in pool.map(_embed_file, paths, chunksize=8)}
-
-    # 2. The simulated recordings.
-    rng = random.Random(1)
-    recordings = []
-    for k in (1, 2, 3, 4):
-        for _ in range(trials):
-            who = rng.sample(sorted(files), k)
-            plan = [(who[0], f) for f in rng.sample(files[who[0]], 20)]
-            for name in who[1:]:
-                plan += [(name, f) for f in rng.sample(files[name], rng.randint(4, 12))]
-            rng.shuffle(plan)
-            recordings.append((k, plan))
-    print(f"{len(recordings)} recordings, {trials} each with 1 to 4 speakers")
-
-    # 3. Each threshold on every recording. A sentence counts as a line of at least 1.6 s.
-    for threshold in (0.3, 0.35, 0.4, 0.45, 0.5):
-        right_count = defaultdict(int)
-        right = wrong = unsure = total = 0
-        main_right = 0
-        for k, plan in recordings:
-            rows, emb = [], {}
-            for i, (name, f) in enumerate(plan):
-                e, seconds = done[str(f)]
-                rows.append(
-                    {
-                        "start": 0.0,
-                        "end": max(seconds, 1.6),
-                        "pitch": None,
-                        "voiced": 0.5,
-                        "confidence": 0.9,
-                        "who": name,
-                    }
-                )
-                emb[i] = e
-            found = find_speakers(rows, emb, threshold)
-            right_count[k] += len(found) == k
-            truth = _who_is_who(rows, found)
-            main_right += bool(found) and truth.get(0) == plan_main(plan)
-            for r in rows:
-                total += 1
-                if r["speaker"] is None:
-                    unsure += 1
-                elif truth[r["speaker"]] == r["who"]:
-                    right += 1
-                else:
-                    wrong += 1
-        mark = "  <- used" if threshold == SPEAKER_SIMILARITY else ""
-        counts = ", ".join(f"{k}: {right_count[k] / trials:.0%}" for k in (1, 2, 3, 4))
-        print(
-            f"threshold {threshold}: speaker count right ({counts}); "
-            f"main speaker right {main_right / len(recordings):.0%}; "
-            f"lines right {right / total:.1%}, wrong {wrong / total:.1%}, "
-            f"unsure {unsure / total:.1%}{mark}"
-        )
+def _labels(rttm: Path, frames: int) -> np.ndarray:
+    """Who speaks when, from an RTTM file: True where a person talks, (frames, people)."""
+    turns = []
+    for text in rttm.read_text(encoding="utf-8").splitlines():
+        fields = text.split()
+        if fields and fields[0] == "SPEAKER":
+            start, length = float(fields[3]), float(fields[4])
+            turns.append((start, start + length, fields[7]))
+    names = sorted({name for _, _, name in turns})
+    out = np.zeros((frames, len(names)), bool)
+    for start, end, name in turns:
+        out[round(start / LABEL_STEP) : round(end / LABEL_STEP), names.index(name)] = True
+    return out
 
 
-def validate_speakers_wild(vox: Path, workers: int, trials: int = 30) -> None:
-    """The same test on VoxCeleb1: interviews from YouTube, in real rooms,
-    with real microphones and background noise. Each speaker's sentences
-    come from one of their videos, as they would in a single video."""
-    import os
-    import random
+def _speakers_job(item: tuple[Path, Path]) -> dict:
+    """One recording, its lines found and given to people as the app does, against its labels.
+    Returns counts, to be added up over recordings."""
+    from scipy.optimize import linear_sum_assignment
 
-    from echo_voice.sources import SPEAKER_SIMILARITY, find_speakers
+    from echo_voice import sources
 
-    # 1. Each speaker's best-stocked video, with at least 6 clips.
-    rng = random.Random(2)
-    videos = {}  # speaker -> [clips of their best-stocked video]
-    for speaker in sorted(os.listdir(vox)):
-        best = []
-        if not speaker.startswith("id"):
-            continue
-        for video in os.scandir(vox / speaker):
-            if video.is_dir():
-                clips = sorted(Path(video.path).glob("*.wav"))
-                if len(clips) > len(best):
-                    best = clips
-        if len(best) >= 6:
-            videos[speaker] = best
+    # 1. The app's lines, and the labels under each: per person, and one person alone.
+    audio, rttm = item
+    y = load(audio)
+    rows, _ = sources.find_lines(y)
+    truth = _labels(rttm, int(len(y) / SR / LABEL_STEP) + 1)
+    share = np.zeros((len(rows), truth.shape[1]))
+    speech, alone = np.zeros(len(rows)), np.zeros(len(rows))
+    for i, row in enumerate(rows):
+        under = truth[int(row["start"] / LABEL_STEP) : int(row["end"] / LABEL_STEP)]
+        share[i] = under.sum(axis=0)
+        speech[i] = under.any(axis=1).sum()
+        alone[i] = (under[:, share[i].argmax()] & (under.sum(axis=1) == 1)).sum()
+    owner = share.argmax(axis=1)
 
-    # 2. The simulated recordings: a main speaker with 12 or more clips (up to 20 used), and
-    # 6 clips of each other speaker.
-    main_pool = [s for s, clips in videos.items() if len(clips) >= 12]
-    recordings = []
-    for k in (1, 2, 3):
-        for _ in range(trials):
-            main = rng.choice(main_pool)
-            others = rng.sample([s for s in videos if s != main], k - 1)
-            plan = [(main, f) for f in videos[main][:20]]
-            for name in others:
-                plan += [(name, f) for f in rng.sample(videos[name], 6)]
-            rng.shuffle(plan)
-            recordings.append((k, plan))
-    paths = sorted({str(f) for _, plan in recordings for _, f in plan})
-    print(
-        f"VoxCeleb1: {len(videos)} speakers with a video of 6+ clips; embedding {len(paths)} clips"
-    )
-    with ProcessPoolExecutor(min(workers, 4), initializer=_low_priority) as pool:
-        done = {p: (e, s) for p, e, s in pool.map(_embed_file, paths, chunksize=8)}
+    # 2. Echo's people matched one to one with the real ones, by the speech they share.
+    found = sorted({r["speaker"] for r in rows if r["speaker"] is not None})
+    shared = np.zeros((len(found), truth.shape[1]))
+    for i, row in enumerate(rows):
+        if row["speaker"] is not None:
+            shared[found.index(row["speaker"])] += share[i]
+    pairs = zip(*linear_sum_assignment(-shared), strict=True)
+    match = {found[k]: person for k, person in pairs if shared[k, person] > 0}
 
-    # 3. Each threshold on every recording.
-    for threshold in (0.3, 0.35, 0.4, 0.45, 0.5):
-        right_count = defaultdict(int)
-        right = wrong = unsure = total = 0
-        for k, plan in recordings:
-            rows, emb = [], {}
-            for i, (name, f) in enumerate(plan):
-                e, seconds = done[str(f)]
-                rows.append(
-                    {
-                        "start": 0.0,
-                        "end": seconds,
-                        "pitch": None,
-                        "voiced": 0.5,
-                        "confidence": 0.9,
-                        "who": name,
-                    }
-                )
-                emb[i] = e
-            found = find_speakers(rows, emb, threshold)
-            right_count[k] += len(found) == k
-            truth = _who_is_who(rows, found)
-            for r in rows:
-                total += 1
-                if r["speaker"] is None:
-                    unsure += 1
-                elif truth[r["speaker"]] == r["who"]:
-                    right += 1
-                else:
-                    wrong += 1
-        mark = "  <- used" if threshold == SPEAKER_SIMILARITY else ""
-        counts = ", ".join(f"{k}: {right_count[k] / trials:.0%}" for k in (1, 2, 3))
-        print(
-            f"threshold {threshold}: speaker count right ({counts}); "
-            f"lines right {right / total:.1%}, wrong {wrong / total:.1%}, "
-            f"unsure {unsure / total:.1%}{mark}"
-        )
+    # 3. Whose lines they are, who was found, and whether the suggested lines are right.
+    judged = [i for i in range(len(rows)) if speech[i] * LABEL_STEP >= SHORT_LINE]
+    offered = [p["speaker"] for p in sources.people(rows) if p["good"]]
+    present = [k for k in range(truth.shape[1]) if truth[:, k].sum() * LABEL_STEP >= ENOUGH_SPEECH]
+    picks = [(who, i) for who in offered for i in sources.suggest(rows, 5, {who})]
+    right = [i for who, i in picks if owner[i] == shared[found.index(who)].argmax()]
+    return {
+        "recordings": 1,
+        "lines": len(judged),
+        "right": sum(match.get(rows[i]["speaker"]) == owner[i] for i in judged),
+        "unsure": sum(rows[i]["speaker"] is None for i in judged),
+        "people": len(present),
+        "found": sum(any(match.get(who) == k for who in offered) for k in present),
+        "picks": len(picks),
+        "picks_right": len(right),
+        "picks_clean": sum(alone[i] >= CLEAN_LINE * speech[i] for i in right),
+    }
 
 
-def plan_main(plan):
-    """The speaker with the most sentences in a simulated recording."""
-    names = [name for name, _ in plan]
-    return max(dict.fromkeys(names), key=names.count)
+def validate_speakers(folder: Path, workers: int) -> None:
+    """Who says each line, on every recording of `folder` that has labels: audio/<name>.* with
+    rttm/<name>.rttm beside it."""
+    # 1. The recordings, the largest first, so that none is left running by itself at the end.
+    items = []
+    for audio in (folder / "audio").iterdir():
+        rttm = folder / "rttm" / f"{audio.stem}.rttm"
+        if rttm.is_file():
+            items.append((audio, rttm))
+    items.sort(key=lambda item: item[0].stat().st_size, reverse=True)
+    if not items:
+        sys.exit(f"No recordings with labels in {folder}.")
+    # 2. Each through the app's own steps. The transcriber and the diariser use several cores.
+    total = defaultdict(int)
+    with ProcessPoolExecutor(min(workers, 3), initializer=lower_priority) as pool:
+        for counts in pool.map(_speakers_job, items):
+            for name, n in counts.items():
+                total[name] += n
+
+    def share(part: str, whole: str) -> str:
+        """One count as a percentage of another."""
+        return f"{total[part] / max(total[whole], 1):.1%}"
+
+    print(f"{total['recordings']} recordings, {total['lines']} lines")
+    print(f"lines given to the right person {share('right', 'lines')}, to nobody ", end="")
+    print(share("unsure", "lines"))
+    print(f"people who talk for {ENOUGH_SPEECH:.0f} s or more: {total['found']} of ", end="")
+    print(f"{total['people']} found")
+    print(f"suggested lines: {total['picks']}, the right person's {share('picks_right', 'picks')}")
+    print(f"  and theirs alone {share('picks_clean', 'picks')}")
 
 
 # --- COMMAND LINE ---
@@ -1674,16 +1672,24 @@ HELP = """Check the measurements against data with known answers.
         scored raw, after vocal separation, and after two speech denoisers,
         against the clean original.
 
-    python tools/validate.py other-voice --vcc cache/vcc2018
-        The "other voice" tag on lines split from a long recording
-        (sources.py): for each VCC2018 speaker, 30 of their sentences mixed
-        with 8 by three others, all from the same studio, run through the job;
-        three rounds of fresh random picks.
+    python tools/validate.py words --recordings cache/podcasts
+        The words heard in long recordings (recognise.py) against their
+        transcripts: recordings in audio/ with what is said in
+        text/<name>.txt, both under --recordings, for the recogniser in use
+        and Whisper base.en.
 
-    python tools/validate.py speakers --vcc cache/vcc2018
-        Finding the speakers in a recording (sources.find_speakers): mixes of 1
-        to 4 VCC2018 speakers, how often the count is right and how many lines
-        go to the right speaker, at several thresholds.
+    python tools/validate.py word-times --ami cache/ami
+        When each word is said, for both recognisers, against the AMI
+        meetings' word times, which come from fitting the manual transcripts
+        to the sound (ami_public_manual_1.6.2.zip beside the headset mixes in
+        audio/).
+        Download: https://groups.inf.ed.ac.uk/ami/download/ (CC BY 4.0).
+
+    python tools/validate.py speakers --recordings cache/meetings
+        Who says each line of a recording of several people (speakers.py):
+        recordings in audio/ with who speaks when in rttm/, both under
+        --recordings. How many lines go to the right person, how many of the
+        people are found, and whether the suggested lines are one person's.
 
 Each prints the current method next to the alternatives that were considered.
 """
@@ -1724,31 +1730,22 @@ def main() -> None:
     ve = sub.add_parser("voxsim")
     ve.add_argument("--voxsim", type=Path, required=True)
     ve.add_argument("--audio", type=Path, required=True)
-    ov = sub.add_parser("other-voice")
-    ov.add_argument("--vcc", type=Path, required=True)
-    ov.add_argument(
-        "--rounds",
-        type=int,
-        default=3,
-        help="recordings per speaker, each with fresh random picks",
-    )
+    wo = sub.add_parser("words")
+    wo.add_argument("--recordings", type=Path, required=True)
+    wt = sub.add_parser("word-times")
+    wt.add_argument("--ami", type=Path, required=True)
     sp = sub.add_parser("speakers")
-    sp.add_argument("--vcc", type=Path, required=True)
-    sp.add_argument(
-        "--voxceleb",
-        type=Path,
-        help="also test on VoxCeleb1 interviews (cache/voxceleb1)",
-    )
-    for s in (p, f, fl, v, vf, ve, li, cl, ov, sp):
+    sp.add_argument("--recordings", type=Path, required=True)
+    for s in (p, f, fl, v, vf, ve, li, cl, wo, wt, sp):
         s.add_argument("--workers", type=int, default=8)
     # 2. Run the one asked for.
     args = parser.parse_args()
     if args.command == "speakers":
-        validate_speakers(args.vcc, args.workers)
-        if args.voxceleb:
-            validate_speakers_wild(args.voxceleb, args.workers)
-    elif args.command == "other-voice":
-        validate_other_voice(args.vcc, args.rounds, args.workers)
+        validate_speakers(args.recordings, args.workers)
+    elif args.command == "words":
+        validate_words(args.recordings, args.workers)
+    elif args.command == "word-times":
+        validate_word_times(args.ami, args.workers)
     elif args.command == "pitch":
         validate_pitch(args.ptdb, args.workers)
     elif args.command == "formants":

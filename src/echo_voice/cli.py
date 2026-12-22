@@ -19,12 +19,12 @@ from pathlib import Path
 
 from . import __version__
 from .analysis import AnalysisError, analyze, load
+from .priority import lower_priority
 from .scoring import compare
 
 # --- SETTINGS ---
 
 NAME_CHARS = 80  # a voice's name is cut to this many characters
-BELOW_NORMAL_PRIORITY = 0x4000  # Windows' BELOW_NORMAL_PRIORITY_CLASS
 
 
 # --- COMMANDS ---
@@ -137,12 +137,8 @@ def _import(args: argparse.Namespace) -> int:
     from . import autopick, sources
     from .store import Store
 
-    # 1. A few minutes of CPU: on Windows, stay out of the way of games
-    if sys.platform == "win32":
-        import ctypes
-
-        kernel = ctypes.windll.kernel32
-        kernel.SetPriorityClass(kernel.GetCurrentProcess(), BELOW_NORMAL_PRIORITY)
+    # 1. A few minutes of CPU: stay out of the way of games
+    lower_priority()
 
     # 2. The new source, from a link or from a file on this computer
     store = Store(Path(args.data or os.environ.get("ECHO_DATA", "data")))
@@ -175,12 +171,21 @@ def _import(args: argparse.Namespace) -> int:
         print(meta.get("error") or "That didn't finish.", file=sys.stderr)
         return code or 1
 
-    # 4. Pick the lines, if the job couldn't yet (a link's voice had no name), and report
+    # 4. Say what was found. Among several people, the page asks whose voice to practise.
     voice = store.voice_meta(meta["voice_id"])
+    found = f'"{meta["name"]}": {meta["count"]} lines'
+    if meta.get("choose"):
+        count = len(sources.people(store.source_lines(meta["id"]) or []))
+        print(
+            f'{found} by {count} people, for the voice "{voice["name"]}". '
+            "Open the app (echo-voice serve) to choose whose voice to practise."
+        )
+        return 0
+    # The job couldn't pick lines if a link's voice had no name yet.
     autopick.pick(store, voice["id"])
     lines = sum(1 for t in store.list_targets() if t.get("voice_id") == voice["id"])
     print(
-        f'"{meta["name"]}": {meta["count"]} lines, {meta["good"]} of them good to practise on. '
+        f"{found}, {meta['good']} of them good to practise on. "
         f'The voice "{voice["name"]}" now has {lines} lines picked. '
         "Open the app (echo-voice serve) to practise."
     )

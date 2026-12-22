@@ -5,11 +5,10 @@ Description: Which words were said: speech recognition plus a word-level compari
              - The line-matching parts of the score (melody, articulation, rhythm) only mean
                something when the take says the target's words. Sound-based alignment can't
                check that across different voices (it flagged 65% of strangers who said the
-               whole line), so the words are transcribed with Whisper (base.en via
-               faster-whisper, on the CPU) and compared as text.
-             - The recogniser's encoder frames (sounds) are also what recordings are lined up
-               by and what Articulation compares.
-             - Whisper's word times are moved onto the audio (refine_word_times), and words the
+               whole line), so the words are transcribed (recognise.py) and compared as text.
+             - The recogniser writes numbers in words and no hyphens, so a line that was corrected
+               by hand is put that way before it is compared (spoken).
+             - The words' times are moved onto the audio (refine_word_times), and words the
                sound runs together are joined into units (speech_units).
 '''
 
@@ -17,152 +16,47 @@ from __future__ import annotations
 
 import math
 import re
-import threading
 from dataclasses import dataclass, field
 from difflib import SequenceMatcher
 
 import numpy as np
 
-from .models import ModelError, installed
+from . import recognise
 
-# --- THE RECOGNISER ---
-
-MODEL = "base.en"  # Whisper's English base model: about 30 s for 25 minutes on a CPU
-MODEL_FOLDER = "whisper-base.en"  # the folder it is in when it was installed with the app
-# Beam search at temperature 0 only. faster-whisper's default
-# retries an unsure pass with random sampling at rising temperatures, which
-# made the same audio come back differently from run to run (4 transcripts in
-# 6 runs of one test recording: "Steels", "steals", "et cetera"). With 0 alone
-# all 6 matched. A measuring tool should give the same answer twice.
-TEMPERATURE = 0.0
-# The model, loaded on first use. One call into it at a time.
-_lock = threading.Lock()
-_model = None
+# A word that ends a sentence (. ? ! or …) or a clause (, ; : or a dash), either
+# followed by closing quotes or brackets.
+SENTENCE_END = re.compile(r"[.?!…]['\"’”)\]]*$")
+CLAUSE_END = re.compile(r"[,;:—–-]['\"’”)\]]*$")
+# Goes up when a clip's words, or when each is said, would come out differently, so that a
+# line's stored ones are redone. 1: Whisper base.en, 2 (1.3.0): Parakeet TDT-CTC 110M.
+WORDS_VERSION = 2
 
 
-def load_model(threads: int):
-    """The Whisper model on the CPU, in 8 bits, running on this many threads: from the
-    folder installed with the app, else by its name, which faster-whisper downloads from
-    Hugging Face the first time. ModelError if it can't."""
-    from faster_whisper import WhisperModel
-
-    folder = installed(MODEL_FOLDER)
-    try:
-        return WhisperModel(
-            str(folder or MODEL),
-            device="cpu",
-            compute_type="int8",
-            cpu_threads=threads,
-        )
-    except Exception as exc:  # the download raises a family of errors
-        if folder:
-            raise
-        raise ModelError(
-            "Couldn't download the speech recogniser. Check the internet connection and try again."
-        ) from exc
-
-
-def _get_model():
-    """The Whisper model with two threads, loaded the first time."""
-    global _model
-    with _lock:
-        if _model is None:
-            _model = load_model(threads=2)
-        return _model
-
-
-SOUND_STEP = 0.02  # s between the recogniser's frames
-
-
-def sounds(y: np.ndarray) -> np.ndarray:
-    """What the recogniser hears in a 16 kHz mono clip: the frames of its
-    encoder, (frames, 512), one every 20 ms.
-
-    The encoder is trained to turn any voice into the same words. Two people
-    saying one line come out close and one person saying two lines comes out
-    far, which is what lining two recordings up and comparing their *sounds*
-    needs. MFCCs give the opposite: on RAVDESS a stranger saying the right line
-    is as far as the right actor saying the other sentence (scoring.measure).
-    Clips are scored up to 30 s, which is the encoder's window."""
-    from faster_whisper.audio import pad_or_trim
-
-    model = _get_model()
-    with _lock:
-        clip = np.ascontiguousarray(y, dtype=np.float32)
-        features = pad_or_trim(model.feature_extractor(clip))
-        out = np.asarray(model.encode(features))[0]
-    # Only the frames the clip fills; the rest of the window is padding.
-    frames = max(2, math.ceil(len(y) / 16000 / SOUND_STEP))
-    return out[:frames].astype(np.float32)
+# --- THE WORDS OF A CLIP ---
 
 
 def transcribe(y: np.ndarray) -> list[str]:
     """Words spoken in a 16 kHz mono recording, as written (with punctuation)."""
-    model = _get_model()
-    with _lock:
-        segments, _ = model.transcribe(
-            np.ascontiguousarray(y, dtype=np.float32),
-            language="en",
-            beam_size=5,
-            condition_on_previous_text=False,
-            vad_filter=False,
-            temperature=TEMPERATURE,
-        )
-        text = " ".join(s.text for s in segments)
-    # Whisper sometimes writes a cut-off word as a run of block characters;
-    # anything without a letter or digit isn't a word.
-    return [w for w in text.split() if normalise(w)]
-
-
-def glue(words: list[dict]) -> list[dict]:
-    """Join a piece that starts with punctuation onto the word before it.
-    Whisper times "12,000" as two words, "12" and ",000". Shown, that reads
-    "12 ,000"; counted, it is two words where a take that says the same thing
-    has one, and the word check called that a slip."""
-    out: list[dict] = []
-    for w in words:
-        if out and w["text"][:1] in ",.;:!?%":
-            last = out[-1] | {
-                "text": out[-1]["text"] + w["text"],
-                "end": max(out[-1]["end"], w["end"]),
-            }
-            if "p" in w and "p" in last:
-                last["p"] = min(last["p"], w["p"])
-            out[-1] = last
-        else:
-            out.append(w)
-    return out
+    return [w["text"] for w in recognise.words(y)]
 
 
 def transcribe_timed(y: np.ndarray) -> list[dict]:
     """Like `transcribe`, with where each word starts and ends in seconds.
     Used for targets, so a take can be compared word by word."""
-    model = _get_model()
-    with _lock:
-        segments, _ = model.transcribe(
-            np.ascontiguousarray(y, dtype=np.float32),
-            language="en",
-            beam_size=5,
-            condition_on_previous_text=False,
-            vad_filter=False,
-            word_timestamps=True,
-            temperature=TEMPERATURE,
-        )
-        words = [
-            {
-                "text": w.word.strip(),
-                "start": round(float(w.start), 2),
-                "end": round(float(w.end), 2),
-            }
-            for s in segments
-            for w in s.words or []
-        ]
-    # Words only (with a letter or digit), and none that Whisper timed at no length.
-    kept = [w for w in glue(words) if normalise(w["text"]) and w["end"] > w["start"]]
-    return refine_word_times(y, kept)
+    words = [
+        {"text": w["text"], "start": round(w["start"], 2), "end": round(w["end"], 2)}
+        for w in recognise.words(y)
+    ]
+    return refine_word_times(y, words)
 
 
 # --- WORD TIMINGS ---
+
+# How far either side of where a word was heard to end or start its edge is looked for: the
+# recogniser hears in steps of 80 ms. By the word boundaries that come with 180 sentences of the
+# CMU ARCTIC corpus, 7% of units (speech_units) then end over 60 ms early, against 19% with the
+# edges where they were heard. Anything from 30 to 80 ms does about as well.
+EDGE = 0.05  # s
 
 
 def _levels(y: np.ndarray, hop: int) -> np.ndarray:
@@ -174,13 +68,12 @@ def _levels(y: np.ndarray, hop: int) -> np.ndarray:
 
 
 def refine_word_times(y: np.ndarray, words: list[dict], sr: int = 16000) -> list[dict]:
-    """Move word edges onto the audio. Whisper's word times are approximate,
-    and it often ends a word early, which cuts the word off when it's played
-    on its own. Between two words the edge goes to the quietest point between
-    them; the first word starts, and the last ends, where the sound does.
-    Each word is marked `refined`, so stored timings are only moved once."""
-    if not words or all(w.get("refined") for w in words):
-        return words
+    """Move word edges onto the audio, so that a word played on its own isn't cut off
+    and has nothing of its neighbours. Between two words the edge goes to the quietest
+    point near where it was heard; the first word starts, and the last ends, where the
+    sound does."""
+    if not words:
+        return []
     # 1. Loudness every 10 ms, and the level that counts as quiet
     hop = 160
     db = _levels(y, hop)
@@ -200,10 +93,9 @@ def refine_word_times(y: np.ndarray, words: list[dict], sr: int = 16000) -> list
 
     # 2. Each edge between two words
     for i in range(len(out) - 1):
-        # The valley between this word and the next, searched a little past
-        # where Whisper put each edge (80 ms before, 250 ms after).
-        a = frame(min(out[i]["end"], out[i + 1]["start"]) - 0.08)
-        b = frame(max(out[i]["end"], out[i + 1]["start"]) + 0.25)
+        # The valley between this word and the next.
+        a = frame(min(out[i]["end"], out[i + 1]["start"]) - EDGE)
+        b = frame(max(out[i]["end"], out[i + 1]["start"]) + EDGE)
         b = max(a + 1, min(b, frame(out[i + 1]["end"]) - 1))
         valley = a + int(np.argmin(db[a : b + 1]))
         if db[valley] < quiet:
@@ -232,9 +124,8 @@ def refine_word_times(y: np.ndarray, words: list[dict], sr: int = 16000) -> list
         first -= 1
     out[0]["start"] = min(out[0]["start"], time(max(0, first - 2)))
 
-    # 5. Mark each word, and make none shorter than 50 ms
+    # 5. No word is shorter than 50 ms.
     for w in out:
-        w["refined"] = True
         w["end"] = max(w["end"], round(w["start"] + 0.05, 2))
     return out
 
@@ -333,6 +224,72 @@ def speech_units(y: np.ndarray, words: list[dict], sr: int = 16000) -> list[dict
     ]
 
 
+# --- WORDS AS THEY ARE SPOKEN ---
+
+ONES = (
+    "zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen "
+    "fifteen sixteen seventeen eighteen nineteen"
+).split()
+TENS = "twenty thirty forty fifty sixty seventy eighty ninety".split()
+SIZES = ((10**9, "billion"), (10**6, "million"), (1000, "thousand"), (100, "hundred"))
+# The ordinals that aren't the number with "th" after it.
+ORDINALS = {
+    "one": "first",
+    "two": "second",
+    "three": "third",
+    "five": "fifth",
+    "eight": "eighth",
+    "nine": "ninth",
+    "twelve": "twelfth",
+}
+MONEY = {"$": "dollars", "£": "pounds", "€": "euros"}
+HYPHEN = re.compile(r"[-–—]+")
+# A number as it is written: "12,000", "$2.50", "50%", "1995", "3rd", with any marks around it.
+WRITTEN = re.compile(r"(\W*?)([$£€]?)(\d+(?:,\d{3})*)(\.\d+)?(st|nd|rd|th|%)?(\W*)")
+
+
+def _read_out(n: int) -> list[str]:
+    """A whole number, below a thousand billion, in words."""
+    if n < 20:
+        return [ONES[n]]
+    if n < 100:
+        return [TENS[n // 10 - 2], *(_read_out(n % 10) if n % 10 else [])]
+    size, name = next((size, name) for size, name in SIZES if n >= size)
+    return [*_read_out(n // size), name, *(_read_out(n % size) if n % size else [])]
+
+
+def spoken(word: str) -> list[str]:
+    """A word as the recogniser writes it: one with hyphens is parted there, a number in
+    digits becomes the words it is read out as, and any other word stays as it is."""
+    if HYPHEN.search(word):
+        return [said for part in HYPHEN.split(word) if part for said in spoken(part)]
+    found = WRITTEN.fullmatch(word)
+    if not found or len(found[3]) > 15:
+        return [word]
+    before, money, digits, decimals, ending, after = found.groups()
+    n = int(digits.replace(",", ""))
+    # 1. The number: a year in two halves, anything else whole.
+    if len(digits) == 4 and (1100 <= n < 2000 or 2010 <= n < 2100) and not (decimals or money):
+        century, year = divmod(n, 100)
+        rest = [*(["oh"] if year < 10 else []), *_read_out(year)] if year else ["hundred"]
+        out = [*_read_out(century), *rest]
+    else:
+        out = _read_out(n)
+    if decimals:
+        out += ["point", *(ONES[int(d)] for d in decimals[1:])]
+    # 2. What is written with it.
+    if ending == "%":
+        out.append("percent")
+    elif ending:
+        last = out[-1]
+        out[-1] = ORDINALS.get(last, f"{last[:-1]}ieth" if last.endswith("y") else f"{last}th")
+    if money:
+        out.append(MONEY[money])
+    out[0] = before + out[0]
+    out[-1] += after
+    return out
+
+
 # --- COMPARING WORDS ---
 
 
@@ -354,7 +311,7 @@ def same_word(a: str, b: str) -> bool:
 class LineCheck:
     """A take's words lined up with the target's."""
 
-    target: list[str]  # target's words as transcribed
+    target: list[str]  # the target's words, as they are spoken
     take: list[str]
     # One (kind, target i, take j) per step; kind is match, sub, miss or extra.
     ops: list[tuple[str, int | None, int | None]] = field(default_factory=list)
@@ -373,8 +330,8 @@ class LineCheck:
     def flagged(self) -> bool:
         """Worth telling the user. One misheard word happens to correct takes
         often ("Docs" for "Dogs"); two or more rarely do. On RAVDESS through a
-        simulated mic this flags 7.1% of takes that said the line, all of the
-        other sentence, and 90-96% of takes cut to 60% (tools/validate.py line)."""
+        simulated mic this flags 3.3% of takes that said the line, all of the
+        other sentence, and 88-97% of takes cut to 60% (tools/validate.py line)."""
         return self.errors >= max(2, math.ceil(0.15 * len(self.target)))
 
     @property
@@ -409,8 +366,8 @@ class LineCheck:
 def compare_words(target: list[str], take: list[str]) -> LineCheck:
     """Word-level edit-distance alignment with spelling-tolerant matches."""
     # 1. Only words count, compared in their normal form
-    target = [w for w in target if normalise(w)]
-    take = [w for w in take if normalise(w)]
+    target = [said for w in target for said in spoken(w) if normalise(said)]
+    take = [said for w in take for said in spoken(w) if normalise(said)]
     a = [normalise(w) for w in target]
     b = [normalise(w) for w in take]
 

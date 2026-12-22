@@ -30,6 +30,7 @@ from validate import voxsim_pairs
 
 from echo_voice import similarity
 from echo_voice.analysis import MAX_SECONDS, SR, AnalysisError, analyze, load
+from echo_voice.priority import lower_priority
 
 # --- SETTINGS ---
 
@@ -41,15 +42,6 @@ MONOTONIC = [1, -1, -1, -1, -1]
 
 
 # --- MEASURING THE CLIPS ---
-
-
-def _low_priority():
-    """Pool initializer: run workers below normal priority on Windows (0x4000 is
-    BELOW_NORMAL_PRIORITY_CLASS), so the machine stays usable."""
-    if sys.platform == "win32":
-        import ctypes
-
-        ctypes.windll.kernel32.SetPriorityClass(ctypes.windll.kernel32.GetCurrentProcess(), 0x4000)
 
 
 def _analyse(path: str):
@@ -72,7 +64,7 @@ def clip_features(paths: list[str], cache: Path, workers: int) -> dict:
     todo = [p for p in paths if p not in done]
     if todo:
         print(f"analysing {len(todo)} clips...", file=sys.stderr)
-        with ProcessPoolExecutor(workers, initializer=_low_priority) as pool:
+        with ProcessPoolExecutor(workers, initializer=lower_priority) as pool:
             for i, (path, clip) in enumerate(pool.map(_analyse, todo, chunksize=8), 1):
                 done[path] = clip
                 if i % 2000 == 0:

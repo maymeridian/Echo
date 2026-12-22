@@ -66,20 +66,11 @@ from echo_voice.analysis import (
     speaker_ceiling,
     steadied,
 )
+from echo_voice.priority import lower_priority
 from echo_voice.scoring import component_scores, curve, measure, overall, weighted
 
 # The calibration the app ships: `fit` rewrites it, and `cohort-mean` writes beside it.
 CALIBRATION = Path(__file__).parents[1] / "src" / "echo_voice" / "calibration.json"
-
-
-def low_priority() -> None:
-    """Pool initializer: run workers below normal priority on Windows, so a long
-    calibration doesn't get in the way of whatever else the machine is doing.
-    0x4000 is BELOW_NORMAL_PRIORITY_CLASS."""
-    if sys.platform == "win32":
-        import ctypes
-
-        ctypes.windll.kernel32.SetPriorityClass(ctypes.windll.kernel32.GetCurrentProcess(), 0x4000)
 
 
 # --- SIMULATED MICROPHONE AND ROOM ---
@@ -173,7 +164,7 @@ def collect(ravdess: Path, out: Path, workers: int, seed: int, vcc: Path | None 
     meta = {p.stem: parse(p) for p in files}
     print(f"analysing {len(files)} files twice (clean and through a mic)…", file=sys.stderr)
     voices = {}
-    with ProcessPoolExecutor(workers, initializer=low_priority) as pool:
+    with ProcessPoolExecutor(workers, initializer=lower_priority) as pool:
         for i, (stem, v) in enumerate(pool.map(analyse_file, files, chunksize=8), 1):
             if v is not None:
                 voices[stem] = v
@@ -262,7 +253,7 @@ def other_lines(vcc: Path, workers: int, seed: int, per_speaker: int = 40) -> li
     files = sorted(vcc.glob("VCC2S*/3*.wav"))
     print(f"hearing {len(files)} VCC2018 files twice…", file=sys.stderr)
     heard = {}
-    with ProcessPoolExecutor(workers, initializer=low_priority) as pool:
+    with ProcessPoolExecutor(workers, initializer=lower_priority) as pool:
         for name, v in pool.map(heard_file, files, chunksize=8):
             if v is not None:
                 heard[name] = v
@@ -322,7 +313,7 @@ def cohort_mean(cache: Path, workers: int) -> None:
 
     cohort = cohort_files(cache)
     files = sorted({f for fs in cohort.values() for f in fs})
-    with ProcessPoolExecutor(workers, initializer=low_priority) as pool:
+    with ProcessPoolExecutor(workers, initializer=lower_priority) as pool:
         emb = dict(pool.map(_raw_embedding, files, chunksize=16))
     cents = [np.mean([emb[f] for f in fs if emb[f] is not None], axis=0) for fs in cohort.values()]
     mean = np.mean(cents, axis=0)

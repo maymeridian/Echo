@@ -10,20 +10,24 @@ Description: Splits a long recording into lines to pick from, transcribing it on
                1. Downloads the audio of a link (YouTube and the other sites yt-dlp supports), or
                   takes the uploaded file.
                2. Decodes it to 16 kHz mono FLAC, the rate everything else works at.
-               3. Transcribes it with Whisper (the same base.en as `line.py`), with voice
-                  activity filtering and word timestamps.
-               4. Splits the words into lines at sentence ends and pauses, and splits long
-                  sentences at a comma or a pause near the middle.
+               3. Works out what is said, word by word (`recognise.py`), and who speaks when
+                  (`diarize.py`). The two run side by side.
+               4. Works out who says each word (`speakers.py`), and splits the words into lines
+                  where the person changes, at sentence ends and at pauses. Long sentences are
+                  split at a comma or a pause near the middle.
                5. Measures each line: how much of it is voiced (a whisper has no pitch to
-                  compare), how sure Whisper was of the words, and whether it is the recording's
-                  main voice.
+                  compare), how sure the recogniser was of the words, and whether somebody else
+                  speaks at the same time.
+               6. Settles whose voice it is: with several people in it that is for the page to
+                  ask, unless the voice has lines already that say so. Then the voice gets its
+                  best lines (`autopick.py`).
              - The voice is separated from music only for the line that gets picked
                (`clean.py`). On the CPU separation runs at about 1.8x real time, which is too
-               slow for hours of audio, while Whisper does 25 minutes in about 35 s.
-             - There is no background-noise flag. The level between words is a poor guide: on a
-               25-minute video of one soft-spoken speaker it called 136 of 200 lines noisy, but
-               separating a sample of them took out ambience 8-12 dB under the voice, which the
-               separation handles (clean.py: music as loud as the voice comes out clean).
+               slow for hours of audio, while the lines of 25 minutes are found in about a
+               minute.
+             - There is no background-noise flag. The level between words is a poor guide: it
+               called two thirds of one long video noisy, for sound 8-12 dB under the voice, and
+               the separation takes out even music as loud as the voice (clean.py).
 '''
 
 from __future__ import annotations
@@ -36,55 +40,56 @@ import re
 import subprocess
 import sys
 import time
+from collections.abc import Collection
+from concurrent.futures import ThreadPoolExecutor, wait
 from pathlib import Path
 
 import numpy as np
 import soundfile as sf
 
+from . import diarize, identity, recognise, speakers
 from .analysis import HOP, PITCH_CEILING, PITCH_FLOOR, SR
+from .line import CLAUSE_END, SENTENCE_END
 from .models import ModelError
+from .priority import lower_priority
 from .store import META_LOCK, _load, _write, held, lock_file
 
 MAX_HOURS = 4  # the longest recording taken
 # The files in a recording's folder.
 AUDIO = "audio.flac"  # the whole recording, 16 kHz mono
 LINES = "lines.json"  # the lines found in it
+PEOPLE = "people.json"  # the voice of each person in it (speakers.Speech.voices)
 META = "meta.json"  # its name, link and the job's status
 LOCK = "job.lock"  # held by the job working on it, for as long as it runs
-
-# Transcribing. Whisper's features for a whole recording are worked out at once, and take
-# far more memory than its audio: 2.0 GB for half an hour and 14 GB for 3.9 hours. So a long
-# recording is transcribed a piece at a time, each cut where the recording is quietest.
-PIECE = 20 * 60  # s; the longest piece
-CUT_SEARCH = 60  # s before a piece must end in which to look for a quiet place to cut
-CUT_STEP = 0.5  # s of sound whose level is compared there
 
 # Line splitting.
 PAUSE = 0.7  # s of silence that always ends a line
 MAX_LINE = 10.0  # s; longer stretches are split near the middle
 MIN_PIECE = 1.5  # s; neither half of a split may be shorter
-MIN_LINE = 0.6  # s; shorter lines ("Hm.") are dropped
+MIN_LINE = 0.6  # s; shorter lines ("Hm.") are left out
 LEAD, TAIL = 0.2, 0.35  # s added before the first word and after the last
-# A word that ends a sentence (. ? ! or …) or a clause (, ; : or a dash), either
-# followed by closing quotes or brackets.
-SENTENCE_END = re.compile(r"[.?!…]['\"’”)\]]*$")
-CLAUSE_END = re.compile(r"[,;:—–-]['\"’”)\]]*$")
 
 # Flags. See `flags()` for what each means.
 WHISPER_VOICED = 0.2  # share of the words' frames with a pitch
-UNCLEAR_PROB = 0.5  # Whisper's mean word probability
-# Cosine to the recording's main voice. In 36 mixes of VCC2018 studio
-# speakers (30 sentences by one, 8 by three others) it caught 96.1% of the
-# others' lines (94.7% of same-sex ones) and tagged 0.2% of the main
-# speaker's (tools/validate.py other-voice). On a 25-minute video of one
-# speaker it tagged 1 line of 200, a "hmm".
-OTHER_VOICE = 0.4
-EMBED_MIN_SECONDS = 1.5  # shorter lines get no speaker check
-SPEAKER_SIMILARITY = 0.4  # average cosine at which groups of lines stop merging into one speaker
-MIN_SPEAKER_SHARE = 0.05  # a smaller group isn't called a speaker
+# How sure the recogniser has to be of a line's words, on average. In two and a half hours of
+# podcasts, talks and monologues with known words, 1.3% of lines were under this, and 77% of
+# those had a wrong word in them, against 37% of all lines.
+UNCLEAR = 0.8
+# How likely somebody else is to be speaking too, averaged over a line's words. Of six such
+# readings this one best told lines with one voice in them from the rest, in meetings and
+# videos with known speakers (area under the ROC curve 0.94). Over this are 88% of the lines
+# that are a fifth or more not one person's alone, and 15% of the others.
+TALKED_OVER = 0.1
 
 # Suggestions.
 TYPICAL_PITCH = 4.0  # semitones from the voice's median that a suggested line may sit
+OVERLAP_COST = 10.0  # what being talked over takes off a line's fit, times how much it is
+# What being sure of a line's words adds to its fit: nothing at UNCLEAR, up to this at 1. In
+# podcasts and talks with known words, 80% of the first ten lines by `rank` then had every word
+# right, against 69% with the average itself added.
+SURE_WORTH = 2.0
+MAIN = frozenset({0})  # the person whose lines are the longest in all
+SAMPLES = 3  # lines to know each person by
 
 
 class SourceError(RuntimeError):
@@ -301,69 +306,24 @@ def read_audio(folder: Path, start: float = 0.0, end: float | None = None) -> np
 # --- WORDS AND LINES ---
 
 
-def pieces(y: np.ndarray) -> list[tuple[int, int]]:
-    """Where the recording's pieces start and end, in samples: none longer than PIECE, each
-    cut in the middle of the quietest moment of the minute before that. A recording no
-    longer than PIECE is one piece."""
-    step, search = int(CUT_STEP * SR), CUT_SEARCH * SR
-    cuts = [0]
-    while len(y) - cuts[-1] > PIECE * SR:
-        start = cuts[-1] + PIECE * SR - search
-        levels = np.square(y[start : start + search]).reshape(-1, step).mean(axis=1)
-        cuts.append(start + int(levels.argmin()) * step + step // 2)
-    return list(zip(cuts, [*cuts[1:], len(y)]))
-
-
-def transcribe_words(y: np.ndarray, progress=lambda share: None) -> list[dict]:
-    """Every word with its start and end in seconds and Whisper's confidence."""
-    from .line import TEMPERATURE, glue, load_model, normalise
-
-    model = load_model(threads=4)
-    words, duration = [], len(y) / SR
-    for first, last in pieces(y):
-        segments, _ = model.transcribe(
-            np.ascontiguousarray(y[first:last], dtype=np.float32),
-            language="en",
-            beam_size=5,
-            vad_filter=True,
-            condition_on_previous_text=False,
-            word_timestamps=True,
-            temperature=TEMPERATURE,
-        )
-        offset = first / SR
-        for segment in segments:
-            progress(min(1.0, (offset + segment.end) / duration))
-            for w in segment.words or []:
-                text = w.word.strip()
-                if normalise(text) and w.end > w.start:
-                    words.append(
-                        {
-                            "start": offset + float(w.start),
-                            "end": offset + float(w.end),
-                            "text": text,
-                            "p": float(w.probability),
-                        }
-                    )
-    return glue(words)
-
-
 def split_lines(words: list[dict]) -> list[list[dict]]:
-    """Group words into lines someone could say in one go."""
+    """Group words into lines that one person could say in one go. A word's `who` says whose
+    it is, once that is known."""
     lines, current = [], []
     for w in words:
         if current:
             gap = w["start"] - current[-1]["end"]
             ended = SENTENCE_END.search(current[-1]["text"])
+            changed = w.get("who") != current[-1].get("who")
             # A sentence of one or two words ("Ready?") runs on into the next
             # one when there's barely a breath (under 0.25 s) between them.
-            if gap >= PAUSE or (ended and (len(current) >= 3 or gap >= 0.25)):
+            if changed or gap >= PAUSE or (ended and (len(current) >= 3 or gap >= 0.25)):
                 lines.append(current)
                 current = []
         current.append(w)
     if current:
         lines.append(current)
-    out = [piece for line in lines for piece in _shorten(line)]
-    return [line for line in out if line[-1]["end"] - line[0]["start"] >= MIN_LINE]
+    return [piece for line in lines for piece in _shorten(line)]
 
 
 def _shorten(line: list[dict]) -> list[list[dict]]:
@@ -411,12 +371,16 @@ def spans(lines: list[list[dict]], duration: float) -> list[tuple[float, float]]
 # --- MEASURING LINES ---
 
 
-def measure(y: np.ndarray, lines: list[list[dict]]) -> list[dict]:
-    """Each line's text, span and the numbers behind its flags."""
+def measure(y: np.ndarray, lines: list[list[dict]], speech: speakers.Speech) -> list[dict]:
+    """Each line's text, span, person and the numbers behind its flags. Lines under MIN_LINE
+    are left out, though the lines beside them still keep clear of them."""
     import parselmouth
 
     rows = []
     for line, (start, end) in zip(lines, spans(lines, len(y) / SR)):
+        if line[-1]["end"] - line[0]["start"] < MIN_LINE:
+            continue
+        # 1. Its pitch.
         clip = y[int(start * SR) : int(end * SR)]
         snd = parselmouth.Sound(clip.astype(np.float64), sampling_frequency=SR)
         pitch = snd.to_pitch_ac(
@@ -432,114 +396,143 @@ def measure(y: np.ndarray, lines: list[list[dict]]) -> list[dict]:
         for w in line:
             spoken |= (t >= w["start"]) & (t < w["end"])
         voiced = (f0 > 0) & spoken
-        rows.append(
-            {
-                "start": round(start, 2),
-                "end": round(end, 2),
-                "text": " ".join(w["text"] for w in line),
-                "confidence": round(float(np.mean([w["p"] for w in line])), 2),
-                "voiced": round(float(voiced.sum() / spoken.sum()), 2) if spoken.any() else 0.0,
-                # A pitch needs at least 20 voiced frames (0.2 s).
-                "pitch": round(float(np.median(f0[voiced]))) if voiced.sum() >= 20 else None,
-                "same_voice": None,
-            }
-        )
-    emb = embed_lines(y, rows)
-    _main_voice(rows, emb)
-    find_speakers(rows, emb)
+        # 2. What it says, how, and who is heard in it.
+        row = {
+            "start": round(start, 2),
+            "end": round(end, 2),
+            "text": " ".join(w["text"] for w in line),
+            "confidence": round(float(np.mean([w["p"] for w in line])), 2),
+            "voiced": round(float(voiced.sum() / spoken.sum()), 2) if spoken.any() else 0.0,
+            # A pitch needs at least 20 voiced frames (0.2 s).
+            "pitch": round(float(np.median(f0[voiced]))) if voiced.sum() >= 20 else None,
+            **speakers.heard_in(line, line[0]["who"], speech),
+        }
+        rows.append(row | {"flags": flags(row)})
     return rows
 
 
-def embed_lines(y: np.ndarray, rows: list[dict]) -> dict[int, np.ndarray]:
-    """A speaker embedding for every line long enough to judge."""
-    from . import identity
-
-    return {
-        i: identity.embed(y[int(r["start"] * SR) : int(r["end"] * SR)])
-        for i, r in enumerate(rows)
-        if r["end"] - r["start"] >= EMBED_MIN_SECONDS
-    }
-
-
-def _main_voice(rows: list[dict], emb: dict[int, np.ndarray]) -> None:
-    """How close each line is to the voice that most of the recording is in.
-
-    The main voice's centre is the average embedding of the half of the lines
-    that agree best with all the others, so a few lines by someone else, or a
-    song in the background, don't pull it. With fewer than 4 lines to judge,
-    no line is given a reading."""
-    keep = sorted(emb)
-    if len(keep) < 4:
-        return
-    vectors = np.stack([emb[i] for i in keep])
-    typical = np.median(vectors @ vectors.T, axis=1)
-    centre = vectors[typical >= np.median(typical)].mean(axis=0)
-    centre /= np.linalg.norm(centre)
-    for i, s in zip(keep, vectors @ centre):
-        rows[i]["same_voice"] = round(float(s), 2)
+def flags(row: dict) -> list[str]:
+    """Why a line may be a poor one to practise on."""
+    out = []
+    if row["voiced"] < WHISPER_VOICED:
+        out.append("whispered")  # no pitch: Pitch, Melody and Resonance can't be compared
+    if row["confidence"] < UNCLEAR:
+        out.append("unclear")  # the recogniser wasn't sure of the words
+    return out + _whose_flags(row)
 
 
-def find_speakers(
-    rows: list[dict],
-    emb: dict[int, np.ndarray],
-    threshold: float | None = None,
-) -> list[dict]:
-    """Who speaks in the recording: each line's `speaker` (0 is the one with
-    the most speech; None for a line too short to judge or not clearly anyone's),
-    and one summary per speaker.
-
-    Lines are grouped by average-linkage clustering of their speaker
-    embeddings, merging while the average cosine between two groups is at
-    least `threshold` (SPEAKER_SIMILARITY; tools/validate.py speakers). A group
-    of fewer than 3 lines, or under 5% of them, is too small to call a
-    speaker: its lines join the nearest speaker if they're that close to it,
-    and are left unsure if not. Fewer than 4 lines are taken as one speaker."""
-    from scipy.cluster.hierarchy import fcluster, linkage
-
-    threshold = SPEAKER_SIMILARITY if threshold is None else threshold
-    for r in rows:
-        r["speaker"] = None
-    keep = sorted(emb)
-    if not keep:
-        return []
-    # 1. Group the lines.
-    vectors = np.stack([emb[i] for i in keep])
-    if len(keep) < 4:
-        labels = np.ones(len(keep), dtype=int)
-    else:
-        labels = fcluster(
-            linkage(vectors, method="average", metric="cosine"),
-            t=1 - threshold,
-            criterion="distance",
-        )
-    # 2. The groups big enough to be speakers, the one with the most speech first.
-    seconds = np.array([rows[i]["end"] - rows[i]["start"] for i in keep])
-    groups = {label: np.flatnonzero(labels == label) for label in np.unique(labels)}
-    big = [
-        g
-        for g in groups.values()
-        if len(g) >= min(3, len(keep)) and len(g) >= MIN_SPEAKER_SHARE * len(keep)
-    ]
-    big.sort(key=lambda g: -seconds[g].sum())
-    centres = []
-    for g in big:
-        c = vectors[g].mean(axis=0)
-        centres.append(c / np.linalg.norm(c))
-    # 3. Each line's speaker: its group's, else the nearest speaker if it's close enough.
-    member = {int(j): k for k, g in enumerate(big) for j in g}
-    for j, i in enumerate(keep):
-        if j in member:
-            rows[i]["speaker"] = member[j]
-        elif centres:
-            sims = np.array([vectors[j] @ c for c in centres])
-            if sims.max() >= threshold:
-                rows[i]["speaker"] = int(sims.argmax())
-    return speaker_summary(rows)
+def _whose_flags(row: dict) -> list[str]:
+    """The part of a line's `flags` that is about who says it."""
+    out = []
+    if row["overlap"] > TALKED_OVER:
+        out.append("talked over")  # somebody else speaks at the same time
+    if row["speaker"] is None:
+        out.append("unsure who")  # it may be anyone's, or a sound that isn't speech
+    return out
 
 
-def speaker_summary(rows: list[dict]) -> list[dict]:
-    """One entry per speaker found: how many lines and seconds, typical pitch,
-    and a sample line to play (clear, near 3.5 s long)."""
+# --- A WHOLE RECORDING ---
+
+
+def find_lines(y: np.ndarray, report=lambda step, share: None) -> tuple[list[dict], np.ndarray]:
+    """A whole recording's lines, measured and flagged, and the voices of its people, who are
+    numbered as the lines' `speaker` is. `report(step, share)` hears how far it has got."""
+    # 1. What is said, and who speaks when. Neither uses more than four threads, so they run
+    #    side by side. The slower one says how far along this is.
+    shares = {"words": 0.0, "people": 0.0}
+
+    def heard(share: float) -> None:
+        """Note how far the people have got. It is called from another thread, and `report`
+        writes files, so that is left to this one."""
+        shares["people"] = share
+
+    def transcribed(share: float) -> None:
+        """Report how far the words have got."""
+        shares["words"] = share
+        report("transcribing", min(shares.values()))
+
+    transcribed(0.0)
+    with ThreadPoolExecutor(1) as pool:
+        activity = pool.submit(diarize.activity, y, heard)
+        words = recognise.words(y, transcribed)
+        while wait([activity], timeout=1).not_done:
+            transcribed(1.0)
+    # 2. Who the people are, and who says each word.
+    report("speakers", 0.0)
+    speech = speakers.tell_apart(y, activity.result(), lambda share: report("speakers", share))
+    for word, person in zip(words, speakers.who_said(words, speech)):
+        word["who"] = person
+    # 3. The lines.
+    rows = measure(y, split_lines(words), speech)
+    return rows, _number(rows, speech.voices)
+
+
+def find_people(y: np.ndarray, rows: list[dict], report=lambda step, share: None) -> np.ndarray:
+    """Work out who says each line of a recording that was split by an earlier version of Echo,
+    which told people apart less well. The lines stay as they are. Returns the voices of its
+    people. `report(step, share)` hears how far it has got."""
+    # 1. Who speaks when, which takes most of the time.
+    activity = diarize.activity(y, lambda share: report("speakers", 0.9 * share))
+    speech = speakers.tell_apart(y, activity, lambda share: report("speakers", 0.9 + 0.1 * share))
+    # 2. Each line without the time added around its words, as if it were one word.
+    lines = []
+    for row in rows:
+        start, end = row["start"] + LEAD, row["end"] - TAIL
+        if end - start < MIN_LINE / 2:  # little or nothing was added around it
+            start, end = row["start"], row["end"]
+        lines.append({"start": start, "end": end, "text": row["text"]})
+    # 3. Whose each one is. What was found about its words and its sound still holds.
+    for row, line, person in zip(rows, lines, speakers.who_said(lines, speech)):
+        row |= speakers.heard_in([line], person, speech)
+        kept = [flag for flag in row["flags"] if flag in ("whispered", "unclear")]
+        row["flags"] = kept + _whose_flags(row)
+    return _number(rows, speech.voices)
+
+
+def _number(rows: list[dict], voices: np.ndarray) -> np.ndarray:
+    """Number the people in the lines by how long their lines are together, the longest first.
+    Returns their voices in that order."""
+    seconds = np.zeros(len(voices))
+    for row in rows:
+        if row["speaker"] is not None:
+            seconds[row["speaker"]] += row["end"] - row["start"]
+    order = np.argsort(-seconds, kind="stable")
+    place = {int(person): i for i, person in enumerate(order)}
+    for row in rows:
+        row["speaker"] = place.get(row["speaker"])
+    return voices[order]
+
+
+# --- WHOSE LINES ---
+
+
+def chosen(meta: dict) -> set[int]:
+    """The people of a recording whose lines are its voice's: nobody's while that is still to
+    be chosen, else the main person's unless another was."""
+    if meta.get("choose"):
+        return set()
+    return {meta.get("speaker") or 0, *(meta.get("also") or [])}
+
+
+def is_theirs(row: dict, who: Collection[int] = MAIN) -> bool:
+    """Is this line by one of these people?"""
+    if row.get("speaker") is not None:
+        return row["speaker"] in who
+    # Recordings split before Echo 1.3 have no `overlap`. A line of one that was too short to
+    # judge counts as anybody's, unless it sounded unlike most of the recording.
+    return bool(who) and "overlap" not in row and "other voice" not in row["flags"]
+
+
+def is_clear(row: dict) -> bool:
+    """Is nothing wrong with this line, whoever says it?"""
+    return not set(row["flags"]) - {"other voice"}
+
+
+def people(rows: list[dict]) -> list[dict]:
+    """Everyone who says a line of the recording, by number, which puts the one who says most
+    first: how many lines they say (`lines`), how many of those are good to practise (`good`),
+    for how long (`seconds`), what share of everyone's lines that is, their typical pitch, and
+    up to SAMPLES lines to know them by, as indices: their best, else their clearest."""
 
     def clarity(i: int) -> float:
         """How good line i is to play as a sample: voiced, clear, and near 3.5 s long."""
@@ -549,103 +542,74 @@ def speaker_summary(rows: list[dict]) -> list[dict]:
     out = []
     for k in sorted({r["speaker"] for r in rows if r.get("speaker") is not None}):
         mine = [i for i, r in enumerate(rows) if r.get("speaker") == k]
+        good = [i for _, i in rank(rows, {k}) if rows[i].get("speaker") == k]
         pitches = [rows[i]["pitch"] for i in mine if rows[i]["pitch"]]
         out.append(
             {
                 "speaker": k,
                 "lines": len(mine),
+                "good": len(good),
                 "seconds": round(sum(rows[i]["end"] - rows[i]["start"] for i in mine), 1),
                 "pitch": round(float(np.median(pitches))) if pitches else None,
-                "sample": max(mine, key=clarity),
+                "samples": (good or sorted(mine, key=clarity, reverse=True))[:SAMPLES],
             }
         )
-    return out
-
-
-def flags(row: dict) -> list[str]:
-    """Why a line may be a poor one to practise on."""
-    out = []
-    if row["voiced"] < WHISPER_VOICED:
-        out.append("whispered")  # no pitch: Pitch, Melody and Resonance can't be compared
-    if row["same_voice"] is not None and row["same_voice"] < OTHER_VOICE:
-        out.append("other voice")
-    if row["confidence"] < UNCLEAR_PROB:
-        out.append("unclear")  # Whisper wasn't sure of the words
-    return out
-
-
-def find_lines(y: np.ndarray, progress=lambda share: None) -> list[dict]:
-    """A whole recording's lines, measured and flagged: transcribed, split and measured."""
-    words = transcribe_words(y, progress)
-    rows = measure(y, split_lines(words))
-    for row in rows:
-        row["flags"] = flags(row)
-    return rows
+    total = sum(p["seconds"] for p in out)
+    return [p | {"share": round(p["seconds"] / total, 3)} for p in out]
 
 
 # --- SUGGESTING LINES ---
 
 
-def line_flags(row: dict, speaker: int = 0) -> list[str]:
-    """A line's flags with "other voice" meaning: not the chosen speaker. Where
-    a line's speaker is known (find_speakers) that decides it; for a line too
-    short to judge, the comparison with the main voice does."""
-    out = [f for f in row["flags"] if f != "other voice"]
-    if row.get("speaker") is not None:
-        other = row["speaker"] != speaker
-    else:
-        other = "other voice" in row["flags"]
-    return out + ["other voice"] if other else out
-
-
-def rank(rows: list[dict], speaker: int = 0) -> list[tuple[float, int]]:
-    """(fit, index) for every line worth suggesting, best first.
+def rank(rows: list[dict], who: Collection[int] = MAIN) -> list[tuple[float, int]]:
+    """(fit, index) for every line by these people that is worth suggesting, best first.
 
     A good line to practise is untagged, has at least three words, is near
     3.5 s long (long enough to have a tune, short enough to hold in your
-    head), clearly voiced, sure of the words, most like the recording's main
-    voice, a whole sentence rather than a piece of one (its own start and
-    ending make its tune), and in the voice's usual range: within 4 semitones
-    of its median pitch. A line far outside it is usually creaky voice or a
-    pitch tracker off by an octave, and makes a poor target either way. On a
-    25-minute video of one soft-spoken speaker that rules out 19 of 185
-    untagged lines, including two of the five it suggested before, both at
-    98-99 Hz against a typical 191."""
-    clean = [r["pitch"] for r in rows if not line_flags(r, speaker) and r["pitch"]]
-    typical = float(np.median(clean)) if len(clean) >= 5 else None
+    head), clearly voiced, sure of the words, clearly this person's and not
+    talked over, a whole sentence rather than a piece of one (its own start
+    and ending make its tune), and in the voice's usual range: within 4
+    semitones of its median pitch. A line far outside it is usually creaky
+    voice or a pitch tracker off by an octave, and makes a poor target either
+    way."""
+    mine = [i for i, r in enumerate(rows) if is_clear(r) and is_theirs(r, who)]
+    pitches = [rows[i]["pitch"] for i in mine if rows[i]["pitch"]]
+    typical = float(np.median(pitches)) if len(pitches) >= 5 else None
     ranked = []
-    for i, r in enumerate(rows):
-        # 1. Leave out flagged lines, ones under three words or outside 1.5 to 8 s, and ones
-        #    outside the voice's usual range.
+    for i in mine:
+        r = rows[i]
+        # 1. Leave out lines under three words or outside 1.5 to 8 s, and ones outside the
+        #    voice's usual range.
         seconds = r["end"] - r["start"]
-        if line_flags(r, speaker) or len(r["text"].split()) < 3 or not 1.5 <= seconds <= 8:
+        if len(r["text"].split()) < 3 or not 1.5 <= seconds <= 8:
             continue
         if typical and (not r["pitch"] or abs(12 * np.log2(r["pitch"] / typical)) > TYPICAL_PITCH):
             continue
-        # 2. Fit: length, voicing, confidence and likeness to the main voice (0.5 when that
-        #    isn't known), each up to 1, then 0.3 for ending a sentence and 0.1 for starting
-        #    with a capital.
+        # 2. Fit: length, voicing and how clearly the person is heard, each up to 1, and how sure
+        #    the words are, up to SURE_WORTH, less what being talked over costs, then 0.3 for
+        #    ending a sentence and 0.1 for starting with a capital.
         length = 1 - min(abs(seconds - 3.5) / 3.5, 1)
-        same = r["same_voice"] if r["same_voice"] is not None else 0.5
-        fit = length + r["voiced"] + r["confidence"] + same
+        sure = max(0.0, (r["confidence"] - UNCLEAR) / (1 - UNCLEAR))
+        fit = length + r["voiced"] + r.get("heard", 0.5) + SURE_WORTH * sure
+        fit -= OVERLAP_COST * r.get("overlap", 0.0)
         text = r["text"].strip()
         fit += 0.3 * bool(SENTENCE_END.search(text)) + 0.1 * text[:1].isupper()  # a whole sentence
         ranked.append((round(fit, 3), i))
     return sorted(ranked, reverse=True)
 
 
-def suggest(rows: list[dict], n: int = 5, speaker: int = 0) -> list[int]:
-    """The `n` lines to start with, best first (see `rank`)."""
-    return [i for _, i in rank(rows, speaker)[:n]]
+def suggest(rows: list[dict], n: int = 5, who: Collection[int] = MAIN) -> list[int]:
+    """The `n` lines of these people to start with, best first (see `rank`)."""
+    return [i for _, i in rank(rows, who)[:n]]
 
 
 def summary(rows: list[dict]) -> dict | None:
     """The voice at a glance, from its untagged lines: typical pitch and range
     (10th to 90th percentile of the lines' medians), pace in words a second,
-    and how much of the speech is voiced. Read speech (CMU ARCTIC) is voiced
-    on 53-60% of its word frames; a soft, breathy voice on about 45%. With
-    fewer than 3 pitches there is no pitch or range."""
-    good = [r for r in rows if not r["flags"]] or rows
+    and how much of the speech is voiced. Of 171 people in videos and meetings,
+    half were voiced on 70% or more of their words' frames, and a tenth on 51%
+    or less. With fewer than 3 pitches there is no pitch or range."""
+    good = [r for r in rows if is_clear(r)] or rows
     pitches = [r["pitch"] for r in good if r["pitch"]]
     if not good:
         return None
@@ -739,6 +703,53 @@ def _name_voice(folder: Path, meta: dict) -> None:
         meta["voice_id"] = store.voice_named(meta["name"])["id"]
 
 
+def _keep(folder: Path, rows: list[dict], voices: np.ndarray) -> None:
+    """Write the lines found in a recording, and the voices of its people, to its folder."""
+    _write(folder / PEOPLE, json.dumps(np.round(voices, 4).tolist()))
+    _write(folder / LINES, json.dumps(rows))  # last: with it there, the job doesn't look again
+
+
+def kept(folder: Path) -> tuple[list[dict] | None, np.ndarray]:
+    """The lines found in a recording before, or None if there are none that read; and the
+    voices of its people, or none where they weren't kept (before Echo 1.3)."""
+    found = []
+    for name in (LINES, PEOPLE):
+        try:
+            found.append(_load(folder / name))
+        except (OSError, ValueError):
+            found.append(None)
+    rows, voices = found
+    return rows, np.array(voices or np.zeros((0, identity.SIZE)))
+
+
+def _pick(folder: Path, meta: dict, rows: list[dict], voices: np.ndarray, report) -> None:
+    """Settle which of the recording's people its voice is, unless that was chosen before, and
+    give the voice its best lines. With nobody chosen yet, none are picked."""
+    from . import autopick
+    from .store import Store
+
+    # 1. Whose voice it is.
+    store = Store(folder.parent.parent)
+    report("picking", 0.0)  # this also reads what the page has chosen meanwhile
+    if meta.get("speaker") is None:
+        meta.update(autopick.whose(store, meta, rows, voices))
+    if meta.get("choose"):
+        return
+    # 2. The lines picked before for somebody else make room.
+    voice_id = meta["voice_id"]
+    autopick.drop_others(store, meta, rows)
+    want = autopick.CHECK_LINES
+    # 3. A new video for a voice that has lines: 3 of its own on top of them.
+    if meta.pop("joined", False):
+        have = sum(1 for line in store.list_targets() if line.get("voice_id") == voice_id)
+        want = max(want, have + 3)
+    # 4. The best lines are picked from what is on disk, so the choice has to be there.
+    store.update_source(meta["id"], speaker=meta["speaker"], choose=False)
+    autopick.pick(store, voice_id, want, lambda done, total: report("picking", done / total))
+    # 5. Its lines may now say who it is in recordings that wait for a choice.
+    autopick.choose_elsewhere(store, voice_id)
+
+
 def run(folder: Path, report=lambda step, share: None) -> int:
     """Process one source folder, keeping meta.json's status up to date.
     `report(step, share)` hears each status written. Returns 0 when done, or
@@ -768,11 +779,11 @@ def run(folder: Path, report=lambda step, share: None) -> int:
         meta.update(current)
         synced = dict(current)
 
-    def status(step: str, share: float | None = None, force: bool = False):
+    def status(step: str, share: float | None = None) -> None:
         """Write the job's step and how far through it is (0 to 1), at most
-        once a second unless `force`."""
+        once a second within a step."""
         now = time.monotonic()
-        if not force and now - last[0] < 1.0:
+        if step == meta.get("status") and now - last[0] < 1.0:
             return
         last[0] = now
         meta.update(status=step, progress=None if share is None else round(share, 3))
@@ -783,8 +794,16 @@ def run(folder: Path, report=lambda step, share: None) -> int:
         # 1. The audio, decoded once to 16 kHz mono FLAC.
         if not (folder / AUDIO).is_file():
             owned = True  # a download or upload copy, deleted once decoded
-            if meta.get("link"):
-                status("downloading", 0.0, force=True)
+            # The recording's own audio comes before its link's: an upload or an imported file
+            # can be given a link before this job has read it.
+            upload = next(folder.glob("upload.*"), None)
+            file = Path(meta["file"]) if meta.get("file") else None
+            if upload is not None:
+                path = upload
+            elif file is not None and (file.is_file() or not meta.get("link")):
+                path, owned = file, False  # `echo-voice import` of a file on this computer
+            elif meta.get("link"):
+                status("downloading", 0.0)
                 path, title, channel = download(
                     meta["link"],
                     folder,
@@ -795,11 +814,9 @@ def run(folder: Path, report=lambda step, share: None) -> int:
                 meta["title"] = title
                 meta["channel"] = channel
                 _name_voice(folder, meta)
-            elif meta.get("file"):  # `echo-voice import` of a file on this computer
-                path, owned = Path(meta["file"]), False
             else:
-                path = next(folder.glob("upload.*"))
-            status("reading", 0.0, force=True)
+                raise SourceError("There is nothing left of this recording to read.")
+            status("reading", 0.0)
             tmp = folder / ("partial." + AUDIO)
             try:
                 meta["duration"] = round(decode(path, tmp, lambda s: status("reading", s)), 2)
@@ -810,66 +827,36 @@ def run(folder: Path, report=lambda step, share: None) -> int:
             os.replace(tmp, folder / AUDIO)
             if owned:
                 path.unlink()
-        y = read_audio(folder)
-        meta["duration"] = round(len(y) / SR, 2)
-        # 2. The lines.
-        rows = None
-        if (folder / LINES).is_file():
-            # Found before (the job stopped part-way, or the recording is
-            # from before speakers were found): keep them, so lines already
-            # added keep their place. A file that can't be read is found again.
-            try:
-                rows = json.loads((folder / LINES).read_text("utf-8"))
-            except ValueError:
-                rows = None
+        meta["duration"] = round(sf.info(folder / AUDIO).duration, 2)
+        # 2. The lines, and who says each. Lines found before are kept (the job stopped
+        #    part-way, or is only to pick), so the ones already added keep their place.
+        rows, voices = kept(folder)
         if rows is None:
-            status("transcribing", 0.0, force=True)
-            rows = find_lines(y, lambda s: status("transcribing", s))
-            _write(folder / LINES, json.dumps(rows))
-        # 3. Who speaks in each line.
-        if any("speaker" not in r for r in rows):
-            status("speakers", None, force=True)
-            find_speakers(rows, embed_lines(y, rows))
-            _write(folder / LINES, json.dumps(rows))
-        # 4. What was found, and the voice it is for.
-        meta.update(
-            count=len(rows),
-            good=sum(1 for r in rows if not line_flags(r, meta.get("speaker") or 0)),
-            error=None,
-        )
-        meta["speakers"] = len(speaker_summary(rows))
+            rows, voices = find_lines(read_audio(folder), status)
+            _keep(folder, rows, voices)
+        elif meta.get("again"):  # they are from an earlier version: who says each, again
+            voices = find_people(read_audio(folder), rows, status)
+            _keep(folder, rows, voices)
+        meta.pop("again", None)
+        meta.update(count=len(rows), error=None)
+        # 3. The voice it is for, which of its people that is, and its best lines, so
+        #    practice can start at once.
         if not meta.get("voice_id"):
             _name_voice(folder, meta)
-        # 5. Give the voice its best lines, so practice can start at once.
         if meta.get("voice_id"):
-            status("picking", 0.0, force=True)
             try:
-                from . import autopick
-                from .store import Store
-
-                store = Store(folder.parent.parent)
-                voice_id = meta["voice_id"]
-                want = None
-                # A new video for a voice that has lines: 3 of its own on top of them.
-                if meta.pop("joined", False):
-                    have = sum(1 for t in store.list_targets() if t.get("voice_id") == voice_id)
-                    want = max(autopick.CHECK_LINES, have + 3)
-
-                def picked(done, total):
-                    """Report picking's progress."""
-                    status("picking", done / total)
-
-                autopick.pick(store, voice_id, want or autopick.CHECK_LINES, report=picked)
+                _pick(folder, meta, rows, voices, status)
             except Exception as exc:  # noqa: BLE001
                 # The lines are found either way; picking is a bonus.
                 print(f"Couldn't pick lines: {exc!r}", file=sys.stderr, flush=True)
-        status("ready", None, force=True)
+        meta["good"] = sum(1 for r in rows if is_clear(r) and is_theirs(r, chosen(meta)))
+        status("ready")
         return 0
     except Exception as exc:  # the job must always leave a status the page can show
         known = isinstance(exc, (SourceError, ModelError))
         meta["error"] = str(exc) if known else f"Something went wrong: {exc!r}"
         meta["download_failed"] = isinstance(exc, DownloadFailed)
-        status("failed", None, force=True)
+        status("failed")
         if not known:
             raise
         return 1
@@ -878,9 +865,5 @@ def run(folder: Path, report=lambda step, share: None) -> int:
 
 
 if __name__ == "__main__":
-    if sys.platform == "win32":  # stay out of the way of games and other work
-        import ctypes
-
-        # 0x4000 is BELOW_NORMAL_PRIORITY_CLASS.
-        ctypes.windll.kernel32.SetPriorityClass(ctypes.windll.kernel32.GetCurrentProcess(), 0x4000)
+    lower_priority()  # stay out of the way of games and other work
     sys.exit(run(Path(sys.argv[1])))

@@ -16,7 +16,7 @@ import numpy as np
 import pytest
 import soundfile as sf
 import uvicorn
-from synth import ARCTIC, SR, compilation, voice
+from synth import ARCTIC, SR, TWO_PEOPLE, compilation, voice
 
 from echo_voice.server import create_app
 
@@ -349,7 +349,8 @@ def test_record_a_clip_from_the_microphone(server, page):
 
 
 def test_a_long_recording_becomes_lines_to_add_to_the_voice(server, page, tmp_path):
-    """A long recording becomes lines: the best are added by themselves, and practised."""
+    """A long recording becomes lines: once it is chosen whose voice it is, the best are added
+    by themselves, and practised."""
     # 1. A recording of about 72 s: over a minute, so it is split into lines.
     path = tmp_path / "Voice lines.wav"
     sf.write(path, compilation(tail=50.0), SR, subtype="PCM_16")
@@ -357,30 +358,40 @@ def test_a_long_recording_becomes_lines_to_add_to_the_voice(server, page, tmp_pa
     page.set_input_files("#new-file", str(path))
     page.wait_for_selector("#recordings .recording")
     assert "Voice lines" in page.text_content("#recordings")
-    page.wait_for_selector("#recordings .btn:not([disabled])", timeout=180000)
 
-    # 2. Its best lines were added by themselves: bdl's four, enough for a voice check.
-    page.wait_for_function("document.querySelectorAll('#voice-lines .vline').length === 4")
+    # 2. bdl's four lines and slt's one: whose voice is it? His best lines are then added by
+    #    themselves, enough for a voice check, and the page turns to them.
+    page.wait_for_selector("#choose-card:not([hidden])", timeout=180000)
+    assert "Several people speak" in page.text_content("#status")
+    page.locator("#choose-list .person").first.locator(".btn").click()
+    page.wait_for_function(
+        "document.querySelector('#status').textContent.startsWith('Done')",
+        timeout=120000,
+    )
+    assert page.is_visible("#voice-lines")
+    assert page.locator("#voice-lines .vline").count() == 4
     found = page.evaluate("fetch('/api/sources').then(r => r.json()).then(s => s[0].count)")
-    assert 5 <= found <= 7  # Whisper sometimes ends a sentence at "Tom" in bdl's a0002
+    assert found == 5
     assert f"{found} lines found · 4 added" in page.text_content("#recordings")
     assert page.locator("#voice-lines .vline input:checked").count() == 4
     assert page.is_enabled("#run-check")
-    assert "Every clear line" in page.text_content("#suggestions")  # slt's is another voice
+    assert "Every clear line" in page.text_content("#suggestions")  # slt's isn't his
     assert page.is_hidden("#autopick")
 
     # 3. The recording's own list of lines, searched and played.
+    page.click("#voice-tabs [data-tab=add]")
     page.click("#recordings .btn")
     page.wait_for_selector("#source:not([hidden]) #lines .line-item")
     assert page.text_content("#source-crumb") == "‹ Brad"
     assert f"{found} lines in 1:12" in page.text_content("#source-status")
-    # Never slt's line, another voice.
+    # Never slt's line.
     assert 1 <= page.locator("#suggested .line-item").count() <= 4
-    # slt's line is hidden as another voice.
-    assert page.locator("#lines .line-item").count() == found - 1
+    # Only the voice's own lines, until everyone's are asked for.
     page.uncheck("#only-good")
+    assert page.locator("#lines .line-item").count() == found - 1
+    page.select_option("#line-who", "all")
     assert page.locator("#lines .line-item").count() == found
-    assert "other voice" in page.text_content("#lines .line-item:last-child .tag")
+    assert page.text_content("#lines .line-item:last-child .speaker-tag") == "person 2"
     page.fill("#line-search", "danger trail")
     assert page.locator("#lines .line-item").count() == 3  # bdl reads a0001 twice, slt once
     page.fill("#line-search", "")
@@ -391,7 +402,6 @@ def test_a_long_recording_becomes_lines_to_add_to_the_voice(server, page, tmp_pa
     )
 
     # 4. A line not added yet opens in the trimmer; one added already opens to practise.
-    page.uncheck("#only-good")
     assert page.text_content("#lines .line-item:last-child .practise") == "Add"  # slt's, not added
     page.click("#lines .line-item:last-child .practise")
     page.wait_for_selector("#trim:not([hidden])")
@@ -423,9 +433,13 @@ def test_a_long_recording_becomes_lines_to_add_to_the_voice(server, page, tmp_pa
     record(page, "#record", fresh=True)
     page.wait_for_selector("#result:not([hidden])", timeout=30000)
     words = page.locator("#words .word")
-    assert words.count() >= 6
+    # In order, with the words he runs together as one.
+    said = " ".join(words.all_text_contents())
+    assert said == "Author of the Danger Trail, Philip Steels, etc."
+    units = words.count()
+    assert 4 <= units < 8
     coloured = page.locator("#words .word.good, #words .word.mid, #words .word.poor")
-    assert coloured.count() == words.count()
+    assert coloured.count() == units
     words.nth(3).click()
     page.wait_for_selector("#word-note:not([hidden])")
     assert page.text_content("#word-note").startswith("“")
@@ -438,7 +452,7 @@ def test_a_long_recording_becomes_lines_to_add_to_the_voice(server, page, tmp_pa
     page.click("#components li:has-text('Resonance') .train-btn")
     page.wait_for_selector("#train:not([hidden])")
     assert page.text_content("#train-title").startswith("Resonance on")
-    assert page.locator("#train-words .word").count() >= 6
+    assert page.locator("#train-words .word").count() == units
     assert page.locator("#train-tips li").count() >= 3
     page.click("#train-listen")
     page.click("#train-say")
@@ -609,18 +623,18 @@ def test_warming_up_shows_live_pitch_and_saves_nothing(server, page, tmp_path):
     assert page.errors == []
 
 
-# --- A PASTED LINK AND ITS SPEAKERS ---
+# --- A PASTED LINK AND THE PEOPLE IN IT ---
 
 
-def test_a_pasted_link_becomes_a_voice_and_its_speakers_are_told_apart(server, page, tmp_path):
-    """A pasted link becomes a voice named after the file, and its two speakers are told apart."""
+def test_a_pasted_link_with_two_people_asks_whose_voice_to_practise(server, page, tmp_path):
+    """A pasted link becomes a voice named after the file. Two people speak in it: the page asks
+    which one to practise, and the choice can be changed or the other given a voice too."""
     import functools
     import http.server
     import socketserver
 
-    # 1. A recording of two speakers, served over HTTP: bdl's four lines, then three by slt.
-    two = ("bdl_arctic_a0001", "bdl_arctic_a0002") * 2 + ("slt_arctic_a0001",) * 3
-    audio = compilation(clips=two, tail=50.0)
+    # 1. A recording of two people, served over HTTP: bdl's four lines and three by slt.
+    audio = compilation(clips=TWO_PEOPLE, tail=50.0)
     sf.write(tmp_path / "Brad and Sally.wav", audio, SR, subtype="PCM_16")
     handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=str(tmp_path))
     handler.log_message = lambda *args: None
@@ -641,40 +655,71 @@ def test_a_pasted_link_becomes_a_voice_and_its_speakers_are_told_apart(server, p
         )
         assert page.get_attribute("#voice-links a", "href") == link  # where it came from
         assert page.is_hidden("#channel-rename")  # a plain file has no channel to offer
-        assert page.locator("#voice-lines .vline").count() == 4  # bdl's: he speaks most
 
-        # 3. Two speakers, told apart: bdl (a man) and slt (a woman).
-        page.wait_for_selector("#speakers-card:not([hidden])")
-        speakers = page.locator("#speakers-card .speaker")
-        assert speakers.count() == 2 and "3 lines" in speakers.nth(1).text_content()
-        assert "This voice" in speakers.nth(0).text_content()
-        assert "2 speakers" in page.text_content("#recordings")
+        # 3. Two people, told apart: bdl (a man) and slt (a woman). No line is added until it is
+        #    known whose voice it is, and each has lines to play to find out.
+        page.wait_for_selector("#choose-card:not([hidden])")
+        assert page.locator("#voice-lines .vline").count() == 0
+        assert "choose whose voice" in page.text_content("#voices")
+        people = page.locator("#choose-list .person")
+        assert people.count() == 2 and "3 lines" in people.nth(1).text_content()
+        people.nth(1).locator(".samples .play").first.click()
+        page.wait_for_function(
+            "[...document.querySelectorAll('.samples .play')].some(b => b.textContent === '■')"
+        )
 
-        # 4. Make the voice slt instead: Echo's picks of bdl give way to hers.
-        speakers.nth(1).locator("button:has-text('Use this one')").click()
+        # 4. The recording's own list, by person.
+        page.click("#recordings .btn")
+        page.wait_for_selector("#source:not([hidden]) #lines .line-item")
+        page.uncheck("#only-good")
+        page.select_option("#line-who", "1")
+        assert page.locator("#lines .line-item").count() == 3
+        page.click("#source-people button")
+        page.wait_for_selector("#choose-card:not([hidden])")
+
+        # 5. Practise slt, under a name of her own: her lines are added.
+        page.fill("#choose-name", "Sally")
+        people.nth(1).locator("button:has-text('Practise this voice')").click()
+        page.wait_for_function(
+            "document.querySelector('#status').textContent.startsWith('Done')",
+            timeout=60000,
+        )
+        assert page.text_content("#voice-name") == "Sally" and page.is_hidden("#choose-card")
+        assert page.locator("#voice-lines .vline").count() == 3
+
+        # 6. bdl after all: Echo's picks of slt give way to his.
+        page.click("#voice-tabs [data-tab=add]")
+        people = page.locator("#speakers-card .person")
+        assert people.count() == 2 and "This voice" in people.nth(1).text_content()
+        assert "2 people" in page.text_content("#recordings")
+        people.nth(0).locator("button:has-text('Use this one')").click()
+        page.wait_for_function(
+            "document.querySelectorAll('#voice-lines .vline').length === 4",
+            timeout=60000,
+        )
+        page.wait_for_function(
+            "document.querySelector('#speakers-card .person').textContent.includes('This voice')",
+            timeout=60000,
+        )
+
+        # 7. slt counted as the same person, and not again.
+        people.nth(1).locator("button:has-text('Same person')").click()
+        page.wait_for_selector("#speakers-card :text('Also this voice')")
+        people.nth(1).locator("button:has-text('Not them')").click()
+        page.wait_for_selector("#speakers-card button:has-text('Same person')")
+
+        # 8. And slt as a voice of her own.
+        people.nth(1).locator("button:has-text('New voice')").click()
+        answer(page)  # with the name it suggests
+        page.wait_for_function(
+            "document.querySelector('#voice-name').textContent === 'Sally, person 2'",
+            timeout=60000,
+        )
         page.wait_for_function(
             "document.querySelectorAll('#voice-lines .vline').length === 3",
             timeout=60000,
         )
-        assert "This voice" in page.locator("#speakers-card .speaker").nth(1).text_content()
-
-        # 5. And bdl as a voice of his own.
-        bdl = page.locator("#speakers-card .speaker").nth(0)
-        bdl.locator("button:has-text('Make a separate voice')").click()
-        answer(page)  # with the name it suggests
-        page.wait_for_function(
-            "document.querySelector('#voice-name').textContent === 'Brad and Sally, speaker 1'",
-            timeout=60000,
-        )
-        assert page.locator("#voice-lines .vline").count() == 4
         assert page.locator("#voices .voice-btn").count() == 2
-
-        # 6. In the recording's own list, each line says whose it is.
-        page.click("#voice-tabs [data-tab=add]")
-        page.click("#recordings .btn")
-        page.wait_for_selector("#source:not([hidden]) #lines .line-item")
-        assert page.is_visible("#source-speakers")
-        assert page.locator("#lines .speaker-tag").count() >= 4
         assert page.errors == []
     finally:
         web.shutdown()
@@ -710,7 +755,8 @@ def test_a_video_that_failed_can_be_tried_again_or_removed(server, page, tmp_pat
         ]
 
         # 2. Once the file is there, trying again works, and names the voice after it.
-        sf.write(folder / "Late.wav", compilation(), SR, subtype="PCM_16")
+        bdl = compilation(("bdl_arctic_a0001", "bdl_arctic_a0002"))
+        sf.write(folder / "Late.wav", bdl, SR, subtype="PCM_16")
         row.locator("button", has_text="Try again").first.click()
         page.wait_for_function(
             "document.querySelector('#voice-name').textContent === 'Late'", timeout=120000
@@ -748,6 +794,34 @@ def test_a_voice_is_renamed_and_deleted_on_the_page(server, page):
     page.click("#delete-voice")
     answer(page)
     page.wait_for_selector("#empty:not([hidden])")
+    assert page.errors == []
+
+
+def test_the_page_is_dark_unless_light_or_the_system_is_chosen(server, page, tmp_path):
+    """Dark at first even where the system is light. A choice shows at once, the graph included,
+    and is kept."""
+    ground = "getComputedStyle(document.body).backgroundColor"
+    dark, light = "rgb(20, 20, 19)", "rgb(246, 245, 242)"
+    # 1. The first visit, on a system set to light
+    page.emulate_media(color_scheme="light")
+    a_line(server, tmp_path)
+    open_the_line(page, server)
+    assert page.evaluate(ground) == dark
+    assert page.input_value("#appearance") == "dark"
+    graph = "document.querySelector('#guide').toDataURL()"
+    drawn = page.evaluate(graph)
+    # 2. Light, which stays after a reload
+    page.select_option("#appearance", "light")
+    assert page.evaluate(ground) == light
+    assert page.evaluate(graph) != drawn
+    page.reload()
+    assert page.evaluate(ground) == light
+    assert page.input_value("#appearance") == "light"
+    # 3. The system's, which can change while Echo is open
+    page.select_option("#appearance", "system")
+    assert page.evaluate(ground) == light
+    page.emulate_media(color_scheme="dark")
+    wait_until(page, lambda: page.evaluate(ground) == dark)
     assert page.errors == []
 
 
@@ -894,7 +968,7 @@ def test_a_recording_being_processed_leaves_the_rest_of_the_page_alone(server, p
         "voice_id": made,
         "link": None,
         "speakers": [],
-        "speaker": 0,
+        "chosen": [0],
         "count": 7,
         "error": None,
         "can_retry": False,

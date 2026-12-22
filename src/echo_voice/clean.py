@@ -13,6 +13,8 @@ Description: Separates the voice from music and background in a target clip.
                cleaned.
              - A clip with no voice in it is refused: what the separator leaves of music alone
                would otherwise be turned up to full level and scored against.
+             - The model is loaded for each clip and let go of after it. That takes about 0.3 s a
+               clip, and kept, it held on to 3.4 GB of memory for as long as the app was open.
 '''
 
 from __future__ import annotations
@@ -40,28 +42,22 @@ SILENT = 1e-4  # a peak below this is silence, as in analysis._prepare
 # music, 0.29.
 LEAST_VOICE = 0.05
 
-# The separator, loaded on first use. One clip goes through it at a time.
-_lock = threading.Lock()
-_separator = None
+_lock = threading.Lock()  # one clip is separated at a time
 
 
-def _get_separator():
-    """The separation model, downloaded the first time and loaded once."""
-    global _separator
-    with _lock:
-        if _separator is None:
-            import sherpa_onnx as so
+def _load_separator():
+    """The separation model, downloaded the first time."""
+    import sherpa_onnx as so
 
-            path = fetch(MODEL_NAME, MODEL_URL, MODEL_SHA256S, "the vocal separation model, 67 MB")
-            threads = max(1, min(4, (os.cpu_count() or 2) // 2))  # half the cores, 1 to 4
-            config = so.OfflineSourceSeparationConfig(
-                model=so.OfflineSourceSeparationModelConfig(
-                    uvr=so.OfflineSourceSeparationUvrModelConfig(model=str(path)),
-                    num_threads=threads,
-                )
-            )
-            _separator = so.OfflineSourceSeparation(config)
-        return _separator
+    path = fetch(MODEL_NAME, MODEL_URL, MODEL_SHA256S, "the vocal separation model, 67 MB")
+    threads = max(1, min(4, (os.cpu_count() or 2) // 2))  # half the cores, 1 to 4
+    config = so.OfflineSourceSeparationConfig(
+        model=so.OfflineSourceSeparationModelConfig(
+            uvr=so.OfflineSourceSeparationUvrModelConfig(model=str(path)),
+            num_threads=threads,
+        )
+    )
+    return so.OfflineSourceSeparation(config)
 
 
 def _level(y: np.ndarray) -> float:
@@ -77,11 +73,10 @@ def vocals(y: np.ndarray, sr: int = 16000) -> np.ndarray:
     if y.size == 0 or float(np.max(np.abs(y))) < SILENT:
         raise AnalysisError("There's no sound in that clip.")
     up = librosa.resample(y, orig_sr=sr, target_sr=MODEL_RATE)
-    separator = _get_separator()
 
-    # 2. Separate; stem 0 is the vocals
+    # 2. Separate; stem 0 is the vocals. The model isn't kept: see the top of the file.
     with _lock:
-        out = separator.process(sample_rate=MODEL_RATE, samples=np.stack([up, up]))
+        out = _load_separator().process(sample_rate=MODEL_RATE, samples=np.stack([up, up]))
     voice = np.asarray(out.stems[0].data).mean(axis=0)
 
     # 3. Back to the clip's rate and length

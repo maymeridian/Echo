@@ -1,8 +1,9 @@
 # Echo user guide
 
 This guide describes each screen of Echo and what it shows. The workflow has
-four stages: create a **voice** from a video link or an uploaded recording;
-let Echo pick the voice's lines, or pick them by hand; record takes on one line
+four stages: create a **voice** from a video link or an uploaded recording, and
+if several people speak in it, choose whose; let Echo pick the voice's lines, or
+pick them by hand; record takes on one line
 at a time and follow the coach's advice; and take a **voice check** across
 several lines to score the voice as a whole. Installation is described in the
 [README](../README.md). How each measurement works, and how it was checked, is
@@ -13,7 +14,7 @@ described in the [method](method.md).
 | Term | Meaning |
 | --- | --- |
 | Voice | The person or character being imitated. A voice holds the lines being practised and the recordings they came from. |
-| Recording | A source recording of a voice, such as a long video of one person talking or a compilation of a game character's voice lines. |
+| Recording | A source recording of a voice, such as a long video, an interview or a compilation of a game character's voice lines. Several people can speak in it. |
 | Line | A short clip of the voice, usually one sentence, cut from a recording or added on its own. The line's clip is the **target**. |
 | Take | One recording of you saying a line, scored against the target. |
 | Part | One of the six measures that make up the score (see [The six parts of the score](#the-six-parts-of-the-score)). |
@@ -36,13 +37,13 @@ given in the [method](method.md).
 | Pitch | Median pitch, in semitones. |
 | Melody | The shape of the pitch contour through the line, once the difference in level is removed. |
 | Resonance | Formants F2 and F3: whether the take sounds brighter or darker than the target. |
-| Articulation | How the speech sounds are shaped, compared through what a speech recogniser hears in each recording. |
+| Articulation | How the speech sounds are shaped, compared through a model that describes sounds and not voices. |
 | Rhythm | Pace (the length from the first to the last voiced sound) and timing within the line. |
 
 ## Voices and the voice page
 
-Everything in Echo belongs to a voice. The sidebar lists the voices, and
-nothing else. A voice's page has three tabs:
+Everything in Echo belongs to a voice. The sidebar lists the voices, with the
+settings below them. A voice's page has three tabs:
 
 | Tab | Contents |
 | --- | --- |
@@ -50,15 +51,19 @@ nothing else. A voice's page has three tabs:
 | **Progress** | Every take as a dot (one colour per line), the average of the last five takes, and each part over your last five takes against your first five. |
 | **Add lines** | Suggested lines, links, uploads, recordings and speakers. A voice with no lines yet opens on this tab. |
 
+Echo is dark by default. **Appearance**, at the bottom of the sidebar, changes
+it to light or to the setting of the operating system. The app's window has the
+same colours as the page; on Windows 11, so has its title bar.
+
 ### The voice at a glance
 
 Each recording summarises the voice from its lines: its typical pitch and
 note, its usual range, its pace in words a second, and how breathy it is.
 Breathiness is described from the share of the words' frames (short stretches
-of audio analysed one at a time) that are voiced. Read speech is voiced on
-53–60% of its word frames; a soft, breathy voice on about 45%. The read-speech
-figure was measured on CMU ARCTIC, a corpus of read speech (Kominek and Black,
-2004; see `summary` in `src/echo_voice/sources.py`).
+of audio analysed one at a time) that are voiced. Of 171 people in videos and
+meetings, half were voiced on 70% or more of these frames and one in ten on 51%
+or less. From 52% a voice is described as full and clear, from 38% as soft with
+some breath in it, and below that as breathy.
 
 ### Your habits against the voice
 
@@ -81,7 +86,7 @@ playlist or a channel is refused, because Echo needs one video.
 
 **Upload a file** takes an audio or video file, which can also be dropped on
 the voice's page. A file over a minute long goes through the same steps as a
-video; a shorter one becomes one line. A clip without a voice in it (silence,
+video; a shorter one becomes one line, and should have one person in it. A clip without a voice in it (silence,
 or only music and background sound) is refused, and the message says why.
 
 ### Processing steps
@@ -92,21 +97,25 @@ A background job processes the recording in six steps:
    most video sites. Live streams are refused, because they have no end to
    wait for.
 2. **Read:** the audio is decoded to mono at a 16 kHz sample rate.
-3. **Transcribe:** voice-activity detection removes stretches with no speech,
-   and Whisper base.en, an English speech-recognition model, transcribes the
-   rest with a timestamp for each word.
-4. **Split:** lines end at full stops and at pauses of 0.7 s or more. Lines
-   over 10 s are split at a comma or pause near the middle.
-5. **Speakers:** the lines are grouped by speaker (see
-   [Recordings with more than one speaker](#recordings-with-more-than-one-speaker)).
-6. **Pick:** the voice receives the five best lines of its speaker, enough for
-   a voice check.
+3. **Transcribe:** a speech-recognition model for English writes down the words,
+   with a time and a confidence for each. A second model works out who speaks
+   when.
+4. **Speakers:** each word is given to the person who says it (see
+   [Recordings of several people](#recordings-of-several-people)).
+5. **Split:** a line ends where somebody else starts to speak, at a full stop,
+   and at a pause of 0.7 s or more. Lines over 10 s are split at a comma or
+   pause near the middle.
+6. **Pick:** the voice receives its person's five best lines, enough for a voice
+   check. If several people speak in the recording, Echo first asks whose voice
+   to practise, unless the voice already has lines that show it.
 
-One 25-minute video took 75 seconds from pasting the link to five picked
-lines. At most two recordings are processed at once, at below-normal priority;
-others wait their turn. Processing continues while other pages of Echo are
-open. If Echo is closed or the computer stops part-way through, processing
-resumes at the next start, after the last step that was finished.
+On a desktop computer with an 8-core processor (AMD Ryzen 7 7800X3D), a
+15-minute talk took 51 s from the file to five picked lines; downloading a link
+comes on top of that. At most two recordings are processed at once, at
+below-normal priority; others wait their turn. Processing continues while other
+pages of Echo are open. If Echo is closed or the computer stops part-way
+through, processing resumes at the next start, after the last step that was
+finished.
 
 ### How the voice is named
 
@@ -143,36 +152,62 @@ For YouTube, yt-dlp also needs a JavaScript runtime. The Windows app includes
 Deno; an installation from source uses whichever of Node, Deno, Bun or QuickJS
 is installed.
 
-### Recordings with more than one speaker
+### Recordings of several people
 
-Videos often contain more than one voice: an interviewer, a second character,
-a narrator. Each line of 1.5 s or more receives a speaker embedding, and the
-lines are grouped by how similar their embeddings are. Speaker 1 is the
-speaker with the most speech, and a new voice is speaker 1. How accurately
-lines are grouped is measured in the [method](method.md).
+A recording can have several people in it: an interview, a podcast, a scene
+with several characters, a compilation. A voice is one person, so Echo works out
+who says each word, and numbers the people by how much they say: person 1 talks
+the most. How accurately it does so is measured in the
+[method](method.md#who-says-each-line).
 
-When a recording has more than one speaker, the voice's page shows
-**Who's speaking**: each speaker's lines, typical pitch and a sample to play.
-Two actions are available for each speaker:
+**Choosing the person.** When more than one person might be meant, the voice's
+page asks **Whose voice do you want to practise?** once the recording is
+processed. It shows, for each person, their share of the talking, their number
+of lines, how many of those are good to practise, their typical pitch, and up to
+three lines to play. **Practise this voice** makes the voice theirs, and Echo then
+picks their best lines. The voice can be named at the same time.
 
-- **Use this one** makes that speaker the voice. Lines that Echo picked from
-  the previous speaker and that you have not practised (in a take or in the
-  trainer) are replaced with the new speaker's.
-- **Make a separate voice** gives that speaker a voice of their own, with
-  their best lines picked.
+Echo does not ask in two cases:
+
+- One person does nearly all the talking: nobody else says 10% of it or has five
+  good lines. The voice is then that person.
+- The voice has lines already, and one person in the new recording clearly sounds
+  like them. The voice's page then says that it went by the lines you already had.
+  If several recordings of a voice wait for the choice, making it for one also
+  settles the others where this holds.
+
+**Changing it later.** For a recording with more than one person, the
+**Add lines** tab shows **Who's speaking**, with the same details and these
+actions for each person:
+
+| Action | Effect |
+| --- | --- |
+| **Use this one** | Makes the voice this person's. Lines that Echo picked from the previous person and that you have not practised (in a take or in the trainer) are replaced with this person's. |
+| **New voice** | Gives this person a voice of their own, with their best lines picked. The recording is not processed again. |
+| **Same person** | For when Echo took one person for two: counts this person's lines as the voice's too. **Not them** undoes it. |
+
+A recording that an earlier version of Echo processed shows **Tell the people in
+it apart again**, which works out who says each of its lines with the current
+method. Lines you practised or picked by hand are kept.
+
+**What is difficult.** Echo tells up to eight people apart at a time, and more
+over a whole recording. Somebody who says only a few words may be missed or be
+marked "unsure who", and people who talk over each other give few usable lines.
 
 ### Tagged lines
 
-In a recording's list each line has a play button and **Practise**, which
-opens the line in the trim view with 1.5 s either side, so that its ends can
-be adjusted. Lines that make poor targets are tagged, and are hidden while
-**Hide whispered, unclear and other voices** is ticked.
+In a recording's list each line has a play button and **Add**, which opens the
+line in the trim view with 1.5 s either side, so that its ends can be adjusted.
+In a recording of several people, **Lines by** chooses whose lines are listed:
+the voice's, one person's or everyone's. Lines that make poor targets are tagged,
+and are hidden while **Hide whispered, unclear and talked-over lines** is ticked.
 
 | Tag | Condition | Consequence |
 | --- | --- | --- |
 | whispered | Under 20% of the words' frames have a pitch. | Pitch, melody and resonance cannot be compared without a pitch, so those parts show "–". |
-| other voice | The line does not sound like the recording's main voice. | This catches the other speakers in a video, or a song in the background. |
-| unclear | Whisper's mean word confidence is under 0.5. | Check the line's words after adding it. |
+| unclear | The recogniser's mean confidence in the line's words is under 0.8. | Three in four of these lines have a wrong word. Check the words after adding the line. |
+| talked over | Somebody else probably speaks at the same time. | The line is not one voice alone, which makes it a poor one to copy. |
+| unsure who | Nobody was clearly heard to be speaking. | The line may be by somebody who hardly speaks, or be a sound that is not speech. |
 
 ### Suggested lines
 
@@ -180,11 +215,11 @@ The voice's page lists the best lines from its recordings that the voice does
 not have yet, each with ▶ and a one-click **Add**. **Auto-pick** adds
 suggested lines until the voice has five. A suggested line:
 
+- is by the voice's person, with nobody else speaking at the same time;
 - is untagged and has at least three words;
 - is near 3.5 s long: long enough to have a tune, and short enough to hold in
   memory;
 - is clearly voiced, with a confident transcript;
-- sounds most like the main voice;
 - is a whole sentence;
 - lies within 4 semitones of the voice's median pitch. A line far outside this
   range usually has an unreliable pitch (see

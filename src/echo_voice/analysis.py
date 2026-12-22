@@ -20,12 +20,12 @@ import numpy as np
 import parselmouth
 import soundfile as sf
 
-from . import identity, line
+from . import identity, sounds
 
 SR = 16000  # Hz: every recording is analysed at this rate, the one the speech models take
 HOP = 160  # 10 ms
 N_FFT = 400  # 25 ms
-MAX_SECONDS = 30.0  # the longest clip scored: the speech recogniser's window (line.sounds)
+MAX_SECONDS = 30.0  # the longest clip scored: as much as sounds.frames hears
 MIN_SECONDS = 0.3  # anything shorter is too little to score
 MIN_VOICED_FRAMES = 20  # 0.2 s of voiced sound before pitch is trusted
 STRAY = 0.15  # s: a sound shorter than this, on its own at either end, is not part of the line
@@ -84,16 +84,16 @@ class Voice:
 
     @cached_property
     def sounds(self) -> np.ndarray:
-        """What a speech recogniser hears, one frame every 20 ms (line.sounds):
+        """The sounds, whoever makes them, one frame every 20 ms (sounds.frames):
         what recordings are lined up by, and what Articulation compares."""
-        return line.sounds(self.y)
+        return sounds.frames(self.y)
 
     @cached_property
     def sound(self) -> np.ndarray:
         """For each of those frames: is there sound, within 40 dB of the
         loudest? Pauses, a silent lead-in or tail, and a gated microphone's
         gaps are left out of what is compared."""
-        hop = int(line.SOUND_STEP * SR)
+        hop = int(sounds.STEP * SR)
         rms = librosa.feature.rms(y=self.y, frame_length=2 * hop, hop_length=hop)[0]
         db = 20 * np.log10(np.maximum(rms, 1e-10))
         on = db > db.max() - 40

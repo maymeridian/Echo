@@ -24,7 +24,6 @@ from __future__ import annotations
 import argparse
 import itertools
 import json
-import sys
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
@@ -38,6 +37,7 @@ from echo_voice.analysis import (
     speaker_ceiling,
     steadied,
 )
+from echo_voice.priority import lower_priority
 from echo_voice.scoring import align, on_grid, read_resonance
 
 # --- THE RECORDINGS ---
@@ -46,15 +46,6 @@ SENTENCES = range(30001, 30013)  # the 12 sentences every VCC2018 speaker reads
 
 
 # --- MEASURING ---
-
-
-def low_priority() -> None:
-    """Pool initializer: run workers below normal priority on Windows (0x4000 is
-    BELOW_NORMAL_PRIORITY_CLASS), so the machine stays usable."""
-    if sys.platform == "win32":
-        import ctypes
-
-        ctypes.windll.kernel32.SetPriorityClass(ctypes.windll.kernel32.GetCurrentProcess(), 0x4000)
 
 
 def job(path: str):
@@ -113,7 +104,7 @@ def main() -> None:
     folders = sources + targets
     paths = [str(folder / f"{n}.wav") for folder in folders for n in SENTENCES]
     voices = {}
-    with ProcessPoolExecutor(args.workers, initializer=low_priority) as pool:
+    with ProcessPoolExecutor(args.workers, initializer=lower_priority) as pool:
         for path, voice in pool.map(job, paths, chunksize=4):
             if voice is not None:
                 voices[path] = voice

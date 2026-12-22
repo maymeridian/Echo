@@ -7,12 +7,12 @@ Description: Compares a take with its target line, scores it 0-100 and says what
                recordings; that part only works when both say the same words. Voice doesn't
                depend on the words: it's the rating listeners would likely give the pair
                (similarity.py, trained on VoxSim).
-             - Alignment: dynamic time warping over what a speech recogniser hears
-               (line.sounds), not over MFCCs. MFCCs carry the voice as much as the words: on
+             - Alignment: dynamic time warping over the sounds as sounds.py describes them,
+               not over MFCCs. MFCCs carry the voice as much as the words: on
                RAVDESS a stranger saying the right line was as far from the target (0.364) as
                the right actor saying the other sentence (0.368), and a real take against a
                breathy target sat past both, so Articulation read 0 whatever was said. The
-               recogniser's frames put a stranger (0.17) between a retake (0.11) and another
+               frames of sounds.py put a stranger (0.17) between a retake (0.11) and another
                sentence (0.23), and they line takes up better: carried along the alignment, a
                line's words landed a median 50 ms from where the take's own transcript has
                them, against 80 ms, and over 200 ms off for 6% of words against 16%
@@ -34,7 +34,7 @@ from pathlib import Path
 import librosa
 import numpy as np
 
-from . import gender, identity, line, similarity
+from . import gender, identity, line, similarity, sounds
 from .analysis import HOP, MIN_VOICED_FRAMES, SR, Voice, shared_ceiling
 
 # Resonance is read from F2 and F3. On a breathy voice near 190 Hz, Praat's F1
@@ -69,7 +69,8 @@ CALIBRATION = json.loads((Path(__file__).parent / "calibration.json").read_text(
 #   2 (1.1.0): alignment and Articulation from what a speech recogniser hears,
 #              Rhythm from that alignment, Resonance from F2 and F3 at one ceiling.
 #   3 (1.1.1): saved audio is read as saved, not trimmed a second time.
-SCORING = 3
+#   4 (1.3.0): the words, and where each is in the line, from another recogniser.
+SCORING = 4
 
 
 # --- MEASURING ---
@@ -83,10 +84,10 @@ class Measures:
     ki: np.ndarray  # ...and the take frame that matches it
     identity: float  # cosine similarity of speaker embeddings, -1..1
     listener: float  # rating listeners would likely give, 1 (different) .. 6 (same)
-    articulation: float  # mean cosine distance of aligned recogniser frames where both have sound
+    articulation: float  # mean cosine distance of the aligned sounds, where both have sound
     tempo: float  # log2 of take / target length, first to last voiced sound
     timing: float  # how far the alignment strays from an even stretch between those, 0..1
-    si: np.ndarray | None = None  # the alignment as found, on 20 ms recogniser frames: target...
+    si: np.ndarray | None = None  # the alignment as found, in 20 ms frames: target...
     sj: np.ndarray | None = None  # ...and take
     step: np.ndarray | None = None  # the distance at each of its steps
     ceiling: float | None = None  # the formant ceiling Resonance was read around
@@ -132,7 +133,7 @@ def resonance_ceilings(target: Voice, take: Voice) -> tuple[float, list[float]]:
 
 
 def align(target: Voice, take: Voice) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """The take lined up with the target by what a recogniser hears in each:
+    """The take lined up with the target by the sounds in each (sounds.py):
     the target's and the take's frame at every step (20 ms frames), and how
     far apart the two sound there."""
     _, path = librosa.sequence.dtw(X=target.sounds.T, Y=take.sounds.T, metric="cosine")
@@ -148,14 +149,14 @@ def on_grid(
     sj: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray]:
     """That alignment on the 10 ms grid pitch and formants are on: the take
-    frame for every target frame, through the middle of each recogniser
-    frame's run."""
+    frame for every target frame, through the middle of each 20 ms frame's
+    run."""
     n_t, n_k, n_s = len(target.times), len(take.times), len(target.sounds)
     first = np.searchsorted(si, np.arange(n_s), side="left")
     last = np.searchsorted(si, np.arange(n_s), side="right") - 1
     middle = (sj[first] + sj[last]) / 2
     ti = np.arange(n_t)
-    # A 20 ms recogniser frame covers two 10 ms frames: frame s is centred at 2s + 0.5.
+    # A 20 ms frame covers two 10 ms frames: frame s is centred at 2s + 0.5.
     along = np.interp(ti, 2 * np.arange(n_s) + 0.5, 2 * middle + 0.5)
     ki = np.clip(np.round(along).astype(int), 0, n_k - 1)
     return ti, ki
@@ -204,7 +205,7 @@ def measure(target: Voice, take: Voice) -> Measures:
     #    TIMING_POINTS stretches of it and not step by step. The alignment wanders by a
     #    frame or two with any change in the sound, and the whole curve from 90 to 20
     #    is a few hundredths wide.
-    per = round(line.SOUND_STEP * SR / HOP)  # 10 ms frames in one recogniser frame
+    per = round(sounds.STEP * SR / HOP)  # 10 ms frames in one of 20 ms
     ts, ks = target.spoken, take.spoken
     ta, ka = si * per, sj * per
     inside = on & (ta >= ts.start) & (ta < ts.stop) & (ka >= ks.start) & (ka < ks.stop)
@@ -432,7 +433,7 @@ def word_breakdown(target: Voice, take: Voice, m: Measures, word_times: list[dic
     line's curves: pitch is the gap between the two medians in semitones;
     melody is that gap minus the typical gap over the line's words, so it shows
     where the take's contour bends differently; resonance is the mean shift of
-    F2 and F3; articulation the distance between what the recogniser hears.
+    F2 and F3; articulation the distance between the sounds.
     Rhythm isn't scored per word: the alignment moves word edges by a frame or
     two, which is a large share of a short word.
 
@@ -441,7 +442,7 @@ def word_breakdown(target: Voice, take: Voice, m: Measures, word_times: list[dic
     """
     ti, ki = m.ti, m.ki
     heard = target.sound[m.si] & take.sound[m.sj]
-    starts = m.si * line.SOUND_STEP  # where each step of the alignment falls in the target
+    starts = m.si * sounds.STEP  # where each step of the alignment falls in the target
     fa_all, fb_all = target.at(m.ceiling)[1:], take.at(m.ceiling)[1:]
     hop = float(target.times[1] - target.times[0]) if len(target.times) > 1 else 0.01
 
@@ -462,7 +463,7 @@ def word_breakdown(target: Voice, take: Voice, m: Measures, word_times: list[dic
             "resonance": None,
             "articulation": None,
         }
-        said = heard & (starts >= w["start"] - line.SOUND_STEP / 2) & (starts < w["end"])
+        said = heard & (starts >= w["start"] - sounds.STEP / 2) & (starts < w["end"])
         if said.sum() >= 2:
             row["articulation"] = round(float(m.step[said].mean()), 3)
         # Pitch and formants compare each side's median over the word, not
@@ -508,9 +509,9 @@ def word_drill(target: Voice, word: dict, attempt: Voice) -> dict:
 
     The same measures as word_breakdown, on the same scale: resonance is the
     mean shift of F2 and F3 between the two medians, pitch the gap between the
-    two medians, articulation the distance between what the recogniser hears
-    in the target's word, cut out and heard by itself, and in the attempt,
-    along their alignment. Comparing one word with the same word keeps resonance fair:
+    two medians, articulation the distance between the sounds of the target's
+    word, cut out and heard by itself, and those of the attempt, along their
+    alignment. Comparing one word with the same word keeps resonance fair:
     each vowel has formants of its own. Formants on single words are what
     Hillenbrand et al. (1995) measured, and where per-recording ceilings cut
     F2/F3 errors over 15% to 1.5%/2.8% (tools/validate.py formant-lines)."""
@@ -546,13 +547,13 @@ def word_drill(target: Voice, word: dict, attempt: Voice) -> dict:
         out["percent"] = round((2 ** (shift / 12) - 1) * 100, 1)
 
     # 4. Articulation. The target's word is heard by itself (with 30 ms either side), as
-    #    the attempt is: the recogniser hears a sound differently with the rest of a
-    #    sentence around it.
+    #    the attempt is: a sound is described differently with the rest of a sentence
+    #    around it.
     heard = target.tracks.setdefault("words", {})
     key = (round(word["start"], 2), round(word["end"], 2))
     if key not in heard:
         start = max(0, int((word["start"] - 0.03) * SR))
-        heard[key] = line.sounds(target.y[start : int((word["end"] + 0.03) * SR)])
+        heard[key] = sounds.frames(target.y[start : int((word["end"] + 0.03) * SR)])
     a, b = heard[key], attempt.sounds
     _, path = librosa.sequence.dtw(X=a.T, Y=b.T, metric="cosine")
     steps = _cosine_steps(a[path[:, 0]], b[path[:, 1]])

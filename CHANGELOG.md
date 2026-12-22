@@ -2,6 +2,71 @@
 
 This file lists the changes in each release of Echo, newest first.
 
+## 1.3.0 (2026-12-22)
+
+A recording can now have several people in it. Echo works out who says each
+line and asks whose voice to practise, which previous versions often got wrong.
+The words are heard by a new speech recogniser, in recordings, lines and takes.
+
+Saved scores change slightly, because every saved take, trainer attempt and
+voice check is scored again with the new recogniser at the first start. The six
+measures, their scales and their weights are unchanged.
+
+### Recordings of several people
+
+- Lines given to the right person rose from 72.3% to 96.1% on 125 videos
+  with two to four people, and from 62.3% to 86.1% on 37 with three to
+  nine ([method](docs/method.md#who-says-each-line)). Who speaks is now decided
+  word by word with Nemotron-3-Diarization, and a line ends where somebody
+  else starts to speak. Previously, a line could hold two people.
+- When more than one person might be meant, the voice's page asks **Whose voice
+  do you want to practise?** and gives, for each, their share of the talking,
+  their typical pitch and up to three lines to play. Previously, Echo took
+  whoever talked the most.
+- When the voice already has lines, Echo recognises its person in a new
+  recording and does not ask.
+- If Echo took one person for two, **Same person** joins them.
+- A line on which somebody else speaks at the same time is tagged "talked
+  over", and one that nobody was clearly heard to say "unsure who". They
+  replace the tag "other voice".
+- A recording's list of lines can be limited to one person, or show everyone's.
+- **Tell the people in it apart again** applies the new method to a recording
+  that an earlier version processed. Its lines, and those added from it, stay.
+
+### Words
+
+- Parakeet TDT-CTC 110M replaces Whisper for transcription. It gets as many
+  words right in podcasts and more in talks (4.5% wrong instead of 5.6%) and
+  monologues (6.9% instead of 8.7%), in about a quarter of the processor time.
+- The word check wrongly flags 3.3% of takes that did say the line, instead of
+  7.1%.
+- The phrases of a line follow the voice more closely: 8% of them now begin or
+  end with more than 0.1 s of a neighbouring word, instead of 32%. The words of
+  existing lines are timed again when they are next used, and words corrected
+  by hand are kept.
+- A line corrected by hand may contain digits and hyphens. "1995" and
+  "well-known" previously counted as words that the take left out.
+- Lines whose words the recogniser was sure of are suggested first.
+
+### Appearance
+
+- Echo is dark by default, in the page and in the app's window. **Appearance** in
+  the sidebar changes it to light or to the system's setting. Previously, Echo
+  always followed the system.
+- On Windows 11, the title bar has the colours of the page, also when Windows
+  shows its accent colour on title bars.
+
+### Fixes
+
+- Echo let go of too little memory after adding a line: it held about 3 GB until
+  it was closed, and now holds 0.7 GB.
+- A link added to an uploaded file before the file had been read made Echo
+  download the link and ignore the file.
+- A trainer attempt was shown under another phrase if the line had been
+  regrouped since. It is now matched by its words.
+- On 64-bit Windows, processing a recording ran at normal priority instead of
+  below normal, and slowed other programs down.
+
 ## 1.2.0 (2026-12-21)
 
 Echo is now a Windows app: one file installs it, and it opens in a window of

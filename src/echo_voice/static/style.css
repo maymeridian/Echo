@@ -2,8 +2,8 @@
 src/echo_voice/static/style.css
 Author: maymeridian
 Description: The page's look: colours for light and dark, the layout, and the parts of each page.
-             - Colours are custom properties on :root, redefined for a dark system theme; the
-               drawings in app.js read them too.
+             - Colours are custom properties on :root: dark, and redefined for light, which
+               theme.js sets. The drawings in app.js read them too.
              - The layout is a sidebar beside the main column; under 760 px wide they stack.
              - From 1180 px wide, the line page puts the coach beside the guide and results.
              - Text on the accent colour is --on-accent, and small text in it --accent-text:
@@ -13,8 +13,32 @@ Description: The page's look: colours for light and dark, the layout, and the pa
 /* --- COLOURS --- */
 
 :root {
-  color-scheme: light dark;
+  color-scheme: dark;
   accent-color: var(--accent);
+  --bg: #141413;
+  --panel: #1d1c1a;
+  --raised: #232220;
+  --text: #ecebe6;
+  --muted: #9a968c;
+  --line: #33312d;
+  --accent: #ff7a3d;
+  --accent-text: #ff8a54;
+  --on-accent: #1c1008;
+  --accent-soft: #3a2418;
+  --target: #7fb0e6;
+  --track: #2a2926;
+  --band: rgba(127, 176, 230, 0.1);
+  --select: rgba(255, 122, 61, 0.14);
+  --good: #7fd6a2;
+  --good-bg: #1b3326;
+  --mid: #f2c46b;
+  --mid-bg: #3a2f17;
+  --bad: #ff9b91;
+  --bad-bg: #3d1f1c;
+  --shadow: none;
+}
+:root[data-theme="light"] {
+  color-scheme: light;
   --bg: #f6f5f2;
   --panel: #ffffff;
   --raised: #fbfaf8;
@@ -36,31 +60,6 @@ Description: The page's look: colours for light and dark, the layout, and the pa
   --bad: #b3261e;
   --bad-bg: #fbe3e1;
   --shadow: 0 1px 2px rgba(28, 27, 25, 0.05), 0 4px 16px rgba(28, 27, 25, 0.04);
-}
-@media (prefers-color-scheme: dark) {
-  :root {
-    --bg: #141413;
-    --panel: #1d1c1a;
-    --raised: #232220;
-    --text: #ecebe6;
-    --muted: #9a968c;
-    --line: #33312d;
-    --accent: #ff7a3d;
-    --accent-text: #ff8a54;
-    --on-accent: #1c1008;
-    --accent-soft: #3a2418;
-    --target: #7fb0e6;
-    --track: #2a2926;
-    --band: rgba(127, 176, 230, 0.1);
-    --select: rgba(255, 122, 61, 0.14);
-    --good: #7fd6a2;
-    --good-bg: #1b3326;
-    --mid: #f2c46b;
-    --mid-bg: #3a2f17;
-    --bad: #ff9b91;
-    --bad-bg: #3d1f1c;
-    --shadow: none;
-  }
 }
 
 /* --- BASE --- */
@@ -371,6 +370,7 @@ div.live { margin: 0 0 12px; }
 .source-tools { display: flex; align-items: center; gap: 8px 16px; flex-wrap: wrap; margin-bottom: 10px; }
 .source-tools input[type="search"] { flex: 1; min-width: 180px; }
 .source-tools label { display: flex; align-items: center; gap: 6px; }
+.source-tools select { padding: 7px 8px; border: 1px solid var(--line); border-radius: 8px; background: var(--raised); color: var(--text); font: inherit; font-size: 13px; }
 .lines { border-top: 1px solid var(--line); }
 .lines .none { padding: 16px 0; color: var(--muted); }
 .line-item { display: grid; grid-template-columns: 32px 52px 1fr auto auto; gap: 12px; align-items: center; padding: 8px 0; border-bottom: 1px solid var(--line); }
@@ -577,14 +577,30 @@ button.brand:hover h1 { color: var(--accent); }
 .progress p { margin: 0; }
 .speakers h3 { margin-bottom: 4px; }
 .speakers .fine { margin: 0 0 8px; }
-.speaker-list { border-top: 1px solid var(--line); }
-.speaker { display: grid; grid-template-columns: 32px 1fr auto; gap: 12px; align-items: center; padding: 9px 6px; border-bottom: 1px solid var(--line); }
-.speaker.current { background: var(--accent-soft); border-radius: 8px; }
-.speaker .play { width: 32px; height: 32px; padding: 0; border: 1px solid var(--line); border-radius: 50%; background: var(--panel); font-size: 11px; cursor: pointer; }
-.speaker .name { font-weight: 600; }
-.speaker-actions { display: flex; flex-wrap: wrap; gap: 6px; justify-content: flex-end; }
+.speakers + .speakers { margin-top: 20px; }
+/* The question whose voice a recording of several people is for. */
+.choose-card { display: flex; flex-direction: column; gap: 12px; border-left: 4px solid var(--accent); }
+.choose-card h2 { font-size: 18px; }
+.choose-name { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; }
+.choose-name input { flex: 0 1 300px; }
+.choose-list { display: flex; flex-direction: column; gap: 18px; }
+.choose-list p { margin: 0 0 6px; }
+/* A person in a recording: what is known of them, what to do with them, and lines of theirs. */
+.people { border-top: 1px solid var(--line); }
+.people .more { padding: 10px 6px 0; }
+.person { display: grid; grid-template-columns: 1fr auto; gap: 6px 12px; align-items: center; padding: 10px 6px; border-bottom: 1px solid var(--line); }
+.person.current { background: var(--accent-soft); border-radius: 8px; }
+.person-text { display: flex; flex-direction: column; min-width: 0; }
+.person-text small { font-size: 12px; color: var(--muted); }
+.person .name { font-weight: 600; }
+.person-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; justify-content: flex-end; }
+.samples { grid-column: 1 / -1; display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 4px 16px; }
+.samples li { display: flex; align-items: center; gap: 8px; min-width: 0; font-size: 13px; color: var(--muted); }
+.samples li span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.samples .play { flex: 0 0 auto; width: 26px; height: 26px; padding: 0; border: 1px solid var(--line); border-radius: 50%; background: var(--panel); color: var(--text); font-size: 10px; cursor: pointer; }
+.samples .play:hover { border-color: var(--muted); }
 .in-use { font-size: 13px; font-weight: 650; color: var(--accent-text); }
-.source-speakers { margin: -6px 0 14px; padding: 8px 12px; border-radius: 8px; background: var(--mid-bg); }
+.source-people { margin: -6px 0 14px; padding: 8px 12px; border-radius: 8px; background: var(--mid-bg); }
 .tag.speaker-tag.s0 { background: var(--accent-soft); color: var(--accent-text); }
 .tag.speaker-tag.s1 { background: var(--band); color: var(--target); }
 .tag.speaker-tag.s2 { background: var(--good-bg); color: var(--good); }
@@ -708,6 +724,9 @@ button.brand:hover h1 { color: var(--accent); }
   .continue { flex-direction: column; align-items: flex-start; }
   .glance-row { grid-template-columns: 1fr; gap: 2px; }
   .score-card:has(.score-card-action) { flex-direction: column; align-items: flex-start; }
+  .person { grid-template-columns: 1fr; }
+  .person-actions { order: 1; justify-content: flex-start; }
+  .person-actions .btn { flex: 0 0 auto; }
   .vline { grid-template-columns: 32px 1fr auto; }
   .vline .in-check { grid-column: 2; }
   .check-lines li { grid-template-columns: 1fr 32px auto; }
@@ -724,9 +743,9 @@ button.brand:hover h1 { color: var(--accent); }
 .live-res { margin-top: 8px; max-width: 520px; }
 .live-res .zone { left: 43.4%; width: 13.2%; } /* within 3.3%: where a word scores 90 or more */
 
-/* --- MICROPHONE BOX AND VERSION --- */
+/* --- SETTINGS AND VERSION --- */
 
-/* The sidebar's microphone box. */
+/* The sidebar's settings: the microphone, when a take stops, and the appearance. */
 .mic-box { margin-top: auto; display: flex; flex-direction: column; gap: 6px; padding: 14px 6px 0; border-top: 1px solid var(--line); }
 .mic-box + .sidebar-foot { margin-top: 0; }
 .mic-box label { font-size: 12px; text-transform: uppercase; letter-spacing: 0.07em; color: var(--muted); }
@@ -738,7 +757,9 @@ button.brand:hover h1 { color: var(--accent); }
 .mic-box .fine { margin: 0; }
 .mic-box label.auto-stop { display: flex; align-items: flex-start; gap: 7px; font-size: 13px; text-transform: none; letter-spacing: 0; color: var(--text); cursor: pointer; }
 .mic-box label.auto-stop input { margin: 2px 0 0; accent-color: var(--accent); }
-.mic-box.attention select { border-color: var(--accent); }
+.mic-box label.appearance { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 13px; text-transform: none; letter-spacing: 0; color: var(--text); }
+.mic-box label.appearance select { width: auto; padding: 4px 6px; }
+.mic-box.attention #mic-select { border-color: var(--accent); }
 .mic-box.attention #mic-note { color: var(--accent-text); font-weight: 600; }
 
 .version { display: block; margin-top: 8px; font-variant-numeric: tabular-nums; }

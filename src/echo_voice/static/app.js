@@ -803,7 +803,13 @@ function renderSidebar() {
           textContent: v.score == null ? "" : Math.round(v.score),
           title: "Voice score, from the last voice check",
         }),
-        el("small", { textContent: v.line_count ? plural(v.line_count, "line") : "no lines yet" }),
+        el("small", {
+          textContent: v.choose
+            ? "choose whose voice"
+            : v.line_count
+              ? plural(v.line_count, "line")
+              : "no lines yet",
+        }),
       );
       button.setAttribute("aria-current", String(v.id === openId));
       button.onclick = async () => (await mayLeave()) && openVoice(v.id);
@@ -941,8 +947,9 @@ function renderHome() {
     ...voices.map((v) => {
       const open = el("button", { type: "button", className: "btn", textContent: "Open" });
       open.onclick = () => openVoice(v.id);
-      const unscored =
-        v.line_count >= v.min_check_lines
+      const unscored = v.choose
+        ? "Several people speak in its video. Open it to choose whose voice to practise."
+        : v.line_count >= v.min_check_lines
           ? "No voice score yet: run a voice check."
           : `${plural(v.line_count, "line")}. ` +
             `Add ${v.min_check_lines - v.line_count} more for a voice check.`;
@@ -975,6 +982,9 @@ function renderHome() {
 // --- VOICE PAGE ---
 // A voice: its score, lines and recordings.
 
+// Whether the tab showing was clicked, rather than chosen by Echo.
+let tabClicked = false;
+
 /** Show one tab of the voice's page. */
 function setVoiceTab(tab) {
   for (const b of document.querySelectorAll("#voice-tabs button")) {
@@ -1001,8 +1011,10 @@ async function openVoice(id, tab = null) {
   remember(`voice:${voice.id}`);
   renderSidebar();
   renderVoice();
-  // A voice with no lines yet opens on "Add lines".
-  setVoiceTab(tab ?? (voice.lines.length ? "practise" : "add"));
+  // A voice with no lines yet opens on "Add lines", until they come (poll).
+  const usual = voice.lines.length ? "practise" : "add";
+  setVoiceTab(tab ?? usual);
+  tabClicked = (tab ?? usual) !== usual;
   show("voice");
 }
 
@@ -1135,55 +1147,172 @@ async function addRecordingLink(s) {
   }
 }
 
-// Recordings with more than one speaker: who they are, and which one the voice is.
+// --- WHO IS IN A RECORDING ---
+// A recording can have several people in it, and a voice is of one of them.
+
+const MOST_PEOPLE = 6; // people to choose from at first; the rest say less
+const FEW_PEOPLE = 3; // up to this many are all listed once one is chosen
+const openLists = new Set(); // ids of recordings whose whole list of people is shown
+const choosing = new Set(); // ids of recordings for which a choice is being sent
+
+/** Redraw what says who is in the voice's recordings: the question whose voice it is, and the
+ * card on the "Add lines" tab. */
+function renderPeople() {
+  renderChoice();
+  renderSpeakers();
+}
+
+/** What is known of a person in a recording: how much they talk, their lines and pitch. */
+function personNote(p) {
+  const share = p.share < 0.01 ? "Under 1%" : `${Math.round(p.share * 100)}%`;
+  const good = p.good ? `${p.good} good to practise` : "none clear enough to suggest";
+  const pitch = p.pitch ? ` · about ${p.pitch} Hz (${noteName(p.pitch)})` : "";
+  return `${share} of the talking · ${plural(p.lines, "line")}, ${good}${pitch}`;
+}
+
+/** A row for a person in a recording: what is known of them, `actions`, and lines to play. */
+function personRow(s, p, ...actions) {
+  const samples = p.samples.map((line) =>
+    el(
+      "li",
+      { title: line.text },
+      playButton(
+        `/api/sources/${s.id}/audio?start=${line.start}&end=${line.end}`,
+        `Play person ${p.speaker + 1}: ${line.text}`,
+      ),
+      el("span", { textContent: `“${line.text}”` }),
+    ),
+  );
+  return el(
+    "li",
+    { className: `person${s.chosen.includes(p.speaker) ? " current" : ""}` },
+    el(
+      "span",
+      { className: "person-text" },
+      el("span", { className: "name", textContent: `Person ${p.speaker + 1}` }),
+      el("small", { textContent: personNote(p) }),
+    ),
+    el("span", { className: "person-actions" }, ...actions),
+    el("ul", { className: "samples" }, ...samples),
+  );
+}
+
+/** People in a recording, a row each from `row`: `first` ones, and the rest once a button is
+ * clicked, which says what `label` makes of how many they are. */
+function peopleList(s, first, label, row) {
+  const shown = openLists.has(s.id) ? s.speakers : first;
+  const rest = s.speakers.length - shown.length;
+  const more = el("button", {
+    type: "button",
+    className: "btn small",
+    textContent: label(rest),
+    onclick: () => {
+      openLists.add(s.id);
+      renderPeople();
+    },
+  });
+  const last = rest ? el("li", { className: "more" }, more) : null;
+  return el("ol", { className: "people" }, ...shown.map(row), last);
+}
+
+/** The question whose voice this is, for recordings with several people in them. */
+function renderChoice() {
+  // 1. The recordings it is still to be chosen for; the card shows only if there are any.
+  const open = voice.recordings.filter((s) => s.status === "ready" && s.choose);
+  $("#choose-card").hidden = !open.length;
+  if (!open.length) return $("#choose-list").replaceChildren();
+  // 2. The voice's name, which is the channel's or the video's until now. What has been typed
+  //    there stays when the page is redrawn.
+  if ($("#choose-name").dataset.voice !== voice.id) {
+    $("#choose-name").dataset.voice = voice.id;
+    $("#choose-name").value = voice.name;
+  }
+  // 3. Who it could be.
+  $("#choose-list").replaceChildren(
+    ...open.map((s) =>
+      el(
+        "div",
+        {},
+        el("p", {
+          textContent: `“${s.name}” has ${plural(s.speakers.length, "voice")} in it.`,
+        }),
+        peopleList(
+          s,
+          s.speakers.slice(0, MOST_PEOPLE),
+          (rest) => `Show ${rest} more, who say less`,
+          (p) =>
+            personRow(
+              s,
+              p,
+              el("button", {
+                type: "button",
+                className: "btn",
+                disabled: choosing.has(s.id),
+                textContent: "Practise this voice",
+                onclick: () => choosePerson(s, p.speaker),
+              }),
+            ),
+        ),
+      ),
+    ),
+  );
+}
+
+/** Recordings of several people whose voice is known: who they are, and which one it is. */
 function renderSpeakers() {
-  // 1. The recordings with more than one speaker; the card shows only if there are any.
-  const multi = voice.recordings.filter((s) => s.status === "ready" && s.speakers?.length > 1);
+  // 1. The recordings with more than one person; the card shows only if there are any.
+  const multi = voice.recordings.filter(
+    (s) => s.status === "ready" && !s.choose && s.speakers.length > 1,
+  );
   $("#speakers-card").hidden = !multi.length;
   $("#speakers-card").replaceChildren(
     ...multi.map((s) => {
-      // 2. A row per speaker: play a sample, and use it or make it a voice of its own.
-      const rows = s.speakers.map((sp) => {
-        const play = playButton(
-          `/api/sources/${s.id}/audio?start=${sp.sample.start}&end=${sp.sample.end}`,
-          `Play speaker ${sp.speaker + 1}`,
-        );
-        const inUse = sp.speaker === s.speaker;
-        const actions = el("span", { className: "speaker-actions" });
-        if (inUse) actions.append(el("span", { className: "in-use", textContent: "This voice" }));
-        else {
-          const use = el("button", {
-            type: "button",
-            className: "btn small",
-            textContent: "Use this one",
-          });
-          use.onclick = () => chooseSpeaker(s, sp.speaker, use);
-          const split = el("button", {
-            type: "button",
-            className: "btn small",
-            textContent: "Make a separate voice",
-          });
-          split.onclick = () => splitSpeaker(s, sp.speaker, split);
-          actions.append(use, split);
+      const main = s.speaker ?? 0;
+      const theirs = (p) => s.chosen.includes(p.speaker);
+      // A small button that does this, off while a choice is being sent.
+      const action = (textContent, title, onclick) =>
+        el("button", {
+          type: "button",
+          className: "btn small",
+          disabled: choosing.has(s.id),
+          textContent,
+          title,
+          onclick,
+        });
+      // 2. A row per person, and what can be done with them.
+      const row = (p) => {
+        const n = p.speaker;
+        if (n === main) {
+          return personRow(s, p, el("span", { className: "in-use", textContent: "This voice" }));
         }
-        const pitch = sp.pitch ? ` · about ${sp.pitch} Hz (${noteName(sp.pitch)})` : "";
-        return el(
-          "li",
-          { className: `speaker${inUse ? " current" : ""}` },
-          play,
-          el(
-            "span",
-            { className: "vline-text" },
-            el("span", {
-              className: "name",
-              textContent: `Speaker ${sp.speaker + 1} · ${plural(sp.lines, "line")}${pitch}`,
-            }),
-            el("small", { textContent: `“${sp.sample.text}”` }),
+        if (theirs(p)) {
+          return personRow(
+            s,
+            p,
+            el("span", { className: "in-use", textContent: "Also this voice" }),
+            action("Not them", "Leave this person's lines out again", () => samePerson(s, n, false)),
+          );
+        }
+        return personRow(
+          s,
+          p,
+          action("Use this one", "Make this voice theirs", () => choosePerson(s, n)),
+          action("New voice", "Give them a voice of their own, with their best lines", () =>
+            separatePerson(s, n),
           ),
-          actions,
+          action(
+            "Same person",
+            `Echo took one person for two: count these lines as person ${main + 1}'s too`,
+            () => samePerson(s, n, true),
+          ),
         );
-      });
-      // 3. A card per recording: what it is, and its speakers.
+      };
+      // 3. A card per recording: what it is, and its people.
+      const why = s.matched
+        ? ", going by the lines you already had"
+        : main === 0
+          ? ", who speaks the most"
+          : "";
       return el(
         "div",
         { className: "speakers" },
@@ -1191,59 +1320,107 @@ function renderSpeakers() {
         el("p", {
           className: "fine",
           textContent:
-            `“${s.name}” has ${s.speakers.length} speakers. ` +
-            `This voice is speaker ${s.speaker + 1}` +
-            `${s.speaker === 0 ? ", who speaks the most" : ""}; ` +
-            "the others' lines are left out of its suggestions. Play each to check.",
+            `“${s.name}” has ${s.speakers.length} people in it. ` +
+            `This voice is person ${main + 1}${why}. ` +
+            "The others' lines are left out of its suggestions.",
         }),
-        el("ol", { className: "speaker-list" }, ...rows),
+        peopleList(
+          s,
+          s.speakers.length > FEW_PEOPLE ? s.speakers.filter(theirs) : s.speakers,
+          (rest) => `Show the other ${rest} people`,
+          row,
+        ),
       );
     }),
   );
 }
 
-/** Make the voice another speaker of a recording; the server re-picks its lines. */
-async function chooseSpeaker(recording, speaker, button) {
-  button.disabled = true;
-  button.textContent = "Switching…";
-  setBusy(`Switching this voice to speaker ${speaker + 1} and picking their best lines…`);
+/** Make the voice this person's; the recording's job then picks their best lines. */
+async function choosePerson(recording, speaker) {
+  const { id } = voice;
+  const name = recording.choose ? $("#choose-name").value.trim() : "";
+  choosing.add(recording.id);
+  openLists.delete(recording.id);
+  renderPeople();
   try {
-    const result = await send(`/api/sources/${recording.id}`, "PATCH", { speaker });
-    await refreshLists();
+    if (name && name !== voice.name) await send(`/api/voices/${id}`, "PATCH", { name });
+    await send(`/api/sources/${recording.id}`, "PATCH", { speaker });
+    await refreshLists(); // it is followed from here on (poll)
     await refreshVoice();
-    const removed = result.removed
-      ? `, ${result.removed} unpractised picks of the other speaker removed`
-      : "";
     setStatus(
-      `This voice is now speaker ${speaker + 1}: ` +
-        `${plural(result.added.length, "line")} of theirs added${removed}.`,
+      `This voice is person ${speaker + 1}. Echo is picking their best lines: each is ` +
+        "separated from the background first, which takes a few seconds a line.",
     );
   } catch (err) {
     setStatus(err.message, true);
-    if (voice) renderSpeakers();
+  } finally {
+    choosing.delete(recording.id);
+    if (voice) renderPeople();
   }
 }
 
-/** Make another speaker of a recording into a voice of their own, and open it. */
-async function splitSpeaker(recording, speaker, button) {
+/** Count another person's lines as the voice's too, or no longer: Echo took one for two. */
+async function samePerson(recording, speaker, same) {
+  const others = recording.chosen.filter((n) => n !== speaker);
+  choosing.add(recording.id);
+  renderPeople();
+  try {
+    const also = same ? [...others, speaker] : others;
+    await send(`/api/sources/${recording.id}`, "PATCH", { also });
+    await refreshVoice();
+    setStatus(
+      same
+        ? `Person ${speaker + 1}'s lines count as this voice's too.`
+        : `Person ${speaker + 1}'s lines are left out again.`,
+    );
+  } catch (err) {
+    setStatus(err.message, true);
+  } finally {
+    choosing.delete(recording.id);
+    if (voice) renderPeople();
+  }
+}
+
+/** Make another person in a recording a voice of their own, and open it. */
+async function separatePerson(recording, speaker) {
   const name = await ask({
     title: "Name the new voice",
-    value: `${voice.name}, speaker ${speaker + 1}`,
+    value: `${voice.name}, person ${speaker + 1}`,
     yes: "Make it",
   });
   if (!name) return;
   const at = page;
-  button.disabled = true;
-  button.textContent = "Making it…";
-  setBusy(`Making “${name}” and picking its best lines…`);
+  choosing.add(recording.id);
+  renderPeople();
   try {
-    const result = await send(`/api/sources/${recording.id}/split`, "POST", { speaker, name });
+    const made = await send(`/api/sources/${recording.id}/split`, "POST", { speaker, name });
     await refreshLists();
-    if (undisturbed(at)) await openVoice(result.voice.id);
-    setStatus(`Made “${name}” with ${plural(result.added.length, "line")}.`);
+    if (undisturbed(at)) await openVoice(made.voice.id);
+    setStatus(`Made “${name}”. Echo is picking their best lines.`);
   } catch (err) {
     setStatus(err.message, true);
-    if (voice) renderSpeakers();
+  } finally {
+    choosing.delete(recording.id);
+    if (voice) renderPeople();
+  }
+}
+
+/** Have a recording that an earlier version of Echo split listened to again. */
+async function findPeopleAgain(recording) {
+  const sure = await ask({
+    title: `Tell the people in “${recording.name}” apart again?`,
+    text:
+      "Echo is better at it now than when it split this recording. That takes about a minute " +
+      "for half an hour of sound. Lines you practised or picked by hand stay.",
+    yes: "Listen again",
+  });
+  if (!sure) return;
+  try {
+    await api(`/api/sources/${recording.id}/people`, { method: "POST" });
+    await refreshLists(); // it is followed from here on (poll)
+    await refreshVoice();
+  } catch (err) {
+    setStatus(err.message, true);
   }
 }
 
@@ -1391,7 +1568,7 @@ function renderVoice() {
 
   // 3. The cards: progress, speakers, score, the voice at a glance, lines and recordings.
   renderProgress();
-  renderSpeakers();
+  renderPeople();
   renderScoreCard();
   $("#voice-glance").hidden = !voice.summary && !voice.you;
   $("#glance-voice").textContent = voice.summary
@@ -1554,7 +1731,7 @@ const CHECK_LINES = 5; // the voice check's default number of lines
 // Picking by hand: one row per recording, opening its full list.
 function pickMoreRows() {
   return voice.recordings
-    .filter((s) => s.status === "ready")
+    .filter((s) => s.status === "ready" && !s.choose)
     .map((s) => {
       const added = voice.lines.filter((l) => l.source === s.id).length;
       const button = el("button", {
@@ -1575,7 +1752,7 @@ function pickMoreRows() {
 // The best lines not added yet, each one click to add, and Auto-pick to
 // top the voice up to the voice check's five.
 function renderSuggestions() {
-  const ready = voice.recordings.some((s) => s.status === "ready");
+  const ready = voice.recordings.some((s) => s.status === "ready" && !s.choose);
   $("#suggest-wrap").hidden = !ready;
   if (!ready) return;
 
@@ -1700,14 +1877,12 @@ function renderVoiceLines() {
     ? `Your lines (${voice.lines.length})`
     : "Your lines";
   if (!voice.lines.length) {
-    $("#voice-lines").replaceChildren(
-      el("li", {
-        className: "none",
-        textContent: voice.recordings.length
-          ? "No lines added yet: pick from the suggested lines below."
-          : "No lines yet. Add a recording or a clip below.",
-      }),
-    );
+    let none = "No lines yet. Add a recording or a clip under “Add lines”.";
+    if (voice.choose) none = "Choose whose voice this is, above, and Echo picks their best lines.";
+    else if (voice.recordings.length) {
+      none = "No lines added yet: pick from the suggested ones under “Add lines”.";
+    }
+    $("#voice-lines").replaceChildren(el("li", { className: "none", textContent: none }));
     return;
   }
   // 2. A row per line: play it, tick it for the voice check, practise it, and how it went.
@@ -1834,8 +2009,8 @@ function recordingNote(s) {
   if (s.status === "failed") return s.error || "didn't work";
   if (s.status !== "ready") return `${stepText(s)}…`;
   const added = voice.lines.filter((l) => l.source === s.id).length;
-  const speakers = s.speakers?.length > 1 ? ` · ${s.speakers.length} speakers` : "";
-  return `${s.count} lines found · ${added} added${speakers}`;
+  const people = s.speakers.length > 1 ? ` · ${s.speakers.length} people` : "";
+  return `${s.count} lines found · ${added} added${people}`;
 }
 
 /** Bring the notes in the list of recordings up to date, leaving its buttons as they are. */
@@ -1863,6 +2038,13 @@ function renderRecordings() {
         });
         source.onclick = () => addRecordingLink(s);
       }
+      // One split by an earlier version of Echo, which told people apart less well.
+      const again = el("button", {
+        type: "button",
+        className: "link add-link",
+        textContent: "Tell the people in it apart again",
+        onclick: () => findPeopleAgain(s),
+      });
       return el(
         "li",
         { className: "recording" },
@@ -1875,6 +2057,7 @@ function renderRecordings() {
             textContent: recordingNote(s),
           }),
           source,
+          s.older ? again : null,
         ),
         s.status === "failed" ? failedActions(s) : open,
       );
@@ -1927,7 +2110,8 @@ function describeVoice(s) {
     parts.push(`around ${s.pitch} Hz (${noteName(s.pitch)}), usually ${s.low}–${s.high} Hz`);
   }
   if (s.rate != null) parts.push(`about ${s.rate} words a second`);
-  // Read speech is voiced on 53-60% of its word frames; a soft, breathy voice on about 45%.
+  // Of 171 people in videos and meetings, 89% were voiced on 52% or more of their words'
+  // frames, and 3% on less than 38%.
   if (s.voiced != null) {
     parts.push(
       s.voiced >= 0.52
@@ -2083,8 +2267,10 @@ const FLAG_NOTES = {
   whispered:
     "Mostly whispered: there's little pitch to compare, so Pitch, Melody and Resonance " +
     "can't be scored.",
-  "other voice": "Sounds like a different person from most of the recording.",
+  "talked over": "Somebody else speaks at the same time, which makes it a poor line to copy.",
   unclear: "The speech recogniser wasn't sure of the words; check the line after adding it.",
+  "unsure who":
+    "Echo can't tell who says this: somebody who hardly speaks, or a sound that isn't speech.",
 };
 
 // Whether a recording is still being processed.
@@ -2107,7 +2293,7 @@ function stepText(s) {
     downloading: `downloading${pct}`,
     reading: `reading${pct}`,
     transcribing: `finding lines${pct}`,
-    speakers: "finding who's speaking",
+    speakers: `finding who's speaking${pct}`,
     picking: `adding the best lines${pct}`,
     ready: `${s.count} lines`,
     failed: "didn't work",
@@ -2120,6 +2306,7 @@ async function openSource(meta) {
   leave();
   source = { ...meta, lines: null };
   remember(`source:${meta.id}`);
+  $("#line-who").replaceChildren(); // whose lines are listed is chosen afresh
   const owner = voiceOf(meta.voice_id);
   $("#source-crumb").textContent = owner ? `‹ ${owner.name}` : "‹ Home";
   $("#source-crumb").onclick = () => (owner ? openVoice(owner.id, "add") : goHome());
@@ -2163,30 +2350,44 @@ function renderSource(withLines = true) {
       `${step[0].toUpperCase()}${step.slice(1)}… ` +
       "A long video takes a minute or two. You can practise something else meanwhile.";
   } else {
+    const good = source.choose ? "" : `, ${source.good} of them good to practise on`;
     text =
-      `${source.count} lines in ${clock(source.duration)}, ` +
-      `${source.good} of them good to practise on. ` +
+      `${source.count} lines in ${clock(source.duration)}${good}. ` +
       "Pick one, check where it starts and ends, " +
       "and it's cleaned of music and background and added to the voice.";
   }
   $("#source-status").textContent = text;
   $("#source-status").classList.toggle("error", source.status === "failed");
 
-  // 2. Its speakers, when there is more than one.
+  // 2. The people in it, when there is more than one.
   const many = source.speakers?.length > 1;
-  $("#source-speakers").hidden = !many;
+  $("#source-people").hidden = !many;
   if (many) {
-    $("#source-speakers").textContent =
-      `${source.speakers.length} speakers. ` +
-      `The voice is speaker ${source.speaker + 1}; ` +
-      "the others' lines are tagged “other voice”. " +
-      "Change it under “Who's speaking” on the voice's page.";
+    const who = source.choose ? "" : ` The voice is person ${(source.speaker ?? 0) + 1}.`;
+    $("#source-people").replaceChildren(
+      `${source.speakers.length} people speak in it.${who} `,
+      el("button", {
+        type: "button",
+        className: "link",
+        textContent: source.choose ? "Choose whose voice to practise" : "Change whose voice it is",
+        onclick: () => openVoice(source.voice_id, "add"),
+      }),
+    );
+  }
+  $("#line-who-box").hidden = !many;
+  if (many && !$("#line-who").options.length) {
+    const option = (value, textContent) => el("option", { value, textContent });
+    $("#line-who").replaceChildren(
+      ...(source.choose ? [] : [option("mine", "This voice")]),
+      option("all", "Everyone"),
+      ...source.speakers.map((p) => option(p.speaker, `Person ${p.speaker + 1}`)),
+    );
   }
 
   // 3. The suggested lines, then all of them.
   const suggested = (source.suggested ?? []).map((i) => source.lines?.[i]).filter(Boolean);
   $("#suggested-wrap").hidden = !suggested.length;
-  $("#suggested").replaceChildren(...suggested.map(lineItem));
+  $("#suggested").replaceChildren(...suggested.map((line) => lineItem(line)));
   $("#all-lines-head").hidden = !source.lines;
   $("#source-tools").hidden = !source.lines;
   if (!source.lines) $("#lines").replaceChildren();
@@ -2202,17 +2403,20 @@ function renderLines() {
   if (!source?.lines) return;
   const query = searchable($("#line-search").value);
   const onlyGood = $("#only-good").checked;
+  const who = $("#line-who").value || "all"; // "mine", "all" or a person's number
+  const by = (l) => who === "all" || (who === "mine" ? l.mine : l.speaker === Number(who));
   const lines = source.lines.filter(
-    (l) => (!onlyGood || !l.flags.length) && (!query || searchable(l.text).includes(query)),
+    (l) =>
+      by(l) && (!onlyGood || !l.flags.length) && (!query || searchable(l.text).includes(query)),
   );
-  $("#lines").replaceChildren(...lines.map(lineItem));
+  $("#lines").replaceChildren(...lines.map((line) => lineItem(line, who === "all")));
   if (!lines.length) {
     $("#lines").append(
       el("li", {
         className: "none",
         textContent: query
-          ? "No line has those words."
-          : "Every line has a flag; untick the box to see them.",
+          ? "None of these lines has those words."
+          : "None of these lines is clear; untick the box to see them.",
       }),
     );
   }
@@ -2225,18 +2429,19 @@ const practised = (line, rec = source) =>
       t.source === rec.id && t.line_start != null && Math.abs(t.line_start - line.start) < 0.05,
   );
 
-/** A row for one of the recording's lines: play it, its tags, and Add or Open. */
-function lineItem(line) {
+/** A row for one of the recording's lines: play it, its tags, and Add or Open. `named`: say
+ * whose line it is, in a recording of several people. */
+function lineItem(line, named = false) {
   // 1. Play it.
   const play = playButton(`/api/sources/${source.id}/audio?start=${line.start}&end=${line.end}`);
-  // 2. Its words, tagged with its speaker, its flags, and whether it is added.
+  // 2. Its words, tagged with who says it, its flags, and whether it is added.
   const text = el("span", { className: "text", textContent: line.text });
-  if (source.speakers?.length > 1 && line.speaker != null) {
+  if (named && source.speakers?.length > 1 && line.speaker != null) {
     text.append(
       " ",
       el("i", {
-        className: `tag speaker-tag s${line.speaker % 4}`, // a colour per speaker, from four
-        textContent: `speaker ${line.speaker + 1}`,
+        className: `tag speaker-tag s${line.speaker % 4}`, // a colour per person, from four
+        textContent: `person ${line.speaker + 1}`,
       }),
     );
   }
@@ -3385,7 +3590,7 @@ async function nextLine(sourceId) {
     const fresh = (line) => !practised(line, rec);
     const pick =
       (rec.suggested ?? []).map((i) => rec.lines[i]).find(fresh) ??
-      rec.lines.find((l) => !l.flags.length && fresh(l));
+      rec.lines.find((l) => l.mine && !l.flags.length && fresh(l));
     if (!pick) return setStatus("You've added every clear line of this recording.");
     await practiseLine(pick, rec);
   } catch (err) {
@@ -3575,13 +3780,7 @@ async function openTrainer(part) {
       const saved = await api(`/api/targets/${current.id}/drills`);
       // Not if the trainer was left, or an attempt made meanwhile is among them.
       if (training?.attempts !== attempts || Object.keys(attempts).length) return;
-      for (const r of saved) {
-        // By position, not number: the line's units may have been regrouped since.
-        const unit = (profile?.words ?? []).findIndex(
-          (w) => r.start >= w.start - 0.02 && r.start < w.end,
-        );
-        if (unit >= 0) (training.attempts[unit] ??= []).push(r);
-      }
+      for (const r of saved) (training.attempts[r.word] ??= []).push(r);
       // Start at the first word not done yet, unless a word was picked meanwhile.
       const next = training.order.findIndex(
         (i) => !passedWord(training.attempts[i] ?? [], training.part),
@@ -4872,7 +5071,10 @@ function renderCheckResult(result) {
         "it would lift the voice score most.",
     );
   }
-  if (weakest && spread > 10) next.push(`Start with your weakest line, “${weakest.line}”.`);
+  if (weakest && spread > 10) {
+    const stop = /[.!?…]$/.test(weakest.line) ? "" : "."; // the line may bring its own
+    next.push(`Start with your weakest line, “${weakest.line}”${stop}`);
+  }
   const practiseWeakest = el("button", {
     type: "button",
     className: "record",
@@ -4967,11 +5169,13 @@ async function poll() {
         await refreshLists(); // its job may have added lines
         if (voice && !$("#voice").hidden) {
           await refreshVoice();
-          setStatus(
-            voice.lines.length
-              ? "Done: the best lines are under “Your lines”, ready to practise."
-              : "",
-          );
+          if (voice.recordings.some((s) => s.status === "ready" && s.choose)) {
+            setStatus("Several people speak in the video: choose whose voice to practise.");
+            $("#choose-card").scrollIntoView({ block: "nearest" });
+          } else if (voice.lines.length) {
+            setStatus("Done: the best lines are under “Your lines”, ready to practise.");
+            if (!tabClicked && !document.activeElement?.closest(".pane")) setVoiceTab("practise");
+          } else setStatus("");
         }
       }
     } catch {}
@@ -5007,7 +5211,10 @@ for (const [form, input] of [
 // A voice's page, and adding lines to it.
 $("#rename-voice").onclick = renameVoice;
 for (const b of document.querySelectorAll("#voice-tabs button")) {
-  b.onclick = () => setVoiceTab(b.dataset.tab);
+  b.onclick = () => {
+    tabClicked = true;
+    setVoiceTab(b.dataset.tab);
+  };
 }
 $("#autopick").onclick = autoPick;
 $("#delete-voice").onclick = deleteVoice;
@@ -5043,6 +5250,7 @@ document.addEventListener("drop", (e) => {
 // A recording's page, and trimming a clip.
 $("#line-search").oninput = renderLines;
 $("#only-good").onchange = renderLines;
+$("#line-who").onchange = renderLines;
 $("#delete-source").onclick = deleteSource;
 $("#trim-start").oninput = renderTrim;
 $("#trim-end").oninput = renderTrim;
@@ -5140,8 +5348,20 @@ window.addEventListener("resize", () => {
   drawGuide();
   renderTrim();
 });
-// Colours come from CSS, so redraw when the theme flips.
-window.matchMedia("(prefers-color-scheme: dark)").addEventListener?.("change", () => drawGuide());
+
+/** Put the chosen appearance on the page (theme.js) and redraw the canvases, which take their
+ * colours from the CSS. */
+function changeTheme() {
+  applyTheme($("#appearance").value);
+  drawGuide();
+  renderTrim();
+}
+$("#appearance").value = chosenTheme();
+$("#appearance").onchange = (e) => {
+  stored.set("echo.theme", e.target.value);
+  changeTheme();
+};
+window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", changeTheme);
 
 /** Redraw the canvases when the window moves to a screen with another scaling, which changes
  * no size on the page. The query names the scaling now, so it is made anew each time. */

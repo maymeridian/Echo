@@ -13,6 +13,8 @@ Description: The local web server: serves the page and answers its API.
                and they start again with it.
              - What reads or writes the data folder runs on a worker thread, never on the event
                loop, so a slow request doesn't hold up the others.
+             - A recording's job also picks its voice's lines, so choosing whose voice a
+               recording of several people is for starts it again.
              - Takes from before the scoring last changed are scored again in the background
                when the app starts.
 '''
@@ -68,8 +70,9 @@ MAX_SOURCE_BYTES = 4 * 1024**3  # 4 GB: a long video
 MAX_SLICE_SECONDS = 90.0  # of a long recording, sent to the page at once
 # A line this far from its voice's usual pitch has an untrustworthy pitch reading.
 SUSPECT_SEMITONES = 7.0
+MOVED = 0.3  # s; how far a unit's start can move when its line is heard again
 JOB_ATTEMPTS = 3  # starts of a recording's job before it is marked failed
-# Jobs at a time. Each takes up to 4 threads and about 2 GB of memory; with two, a short video
+# Jobs at a time. Each takes up to 8 threads and about 2 GB of memory; with two, a short video
 # doesn't wait for a long one.
 MAX_JOBS = 2
 # The names the page may be reached by when the server listens on this computer
@@ -111,17 +114,28 @@ def number(body: dict, key: str, default, kind=int):
         raise HTTPException(422, f"`{key}` must be a number.") from exc
 
 
-def attempted_word(record: dict, timed: list[dict]) -> dict | None:
-    """The unit of the line a trainer attempt was at, found by where it starts:
-    the unit starting there (within 0.02 s), else the one that holds that point,
-    as the page assigns attempts. A line's units can be regrouped after an
-    attempt, so its saved index may point elsewhere or past the end. None when
-    no unit holds it."""
-    start = record.get("start", -1)
-    exact = next((w for w in timed if abs(w["start"] - start) < 0.02), None)
-    if exact is not None:
-        return exact
-    return next((w for w in timed if w["start"] - 0.02 <= start < w["end"]), None)
+def same_file(old: Path, new: Path) -> None:
+    """Put a file that never changes in a second place: the same file under another name, which
+    takes no more room, or a copy where the disk can't do that."""
+    try:
+        os.link(old, new)
+    except OSError:
+        shutil.copy2(old, new)
+
+
+def attempted_word(record: dict, timed: list[dict]) -> int | None:
+    """Which unit of the line a trainer attempt was at: the one with its words, or the
+    nearest of several to where it was, within MOVED. A line's units can be regrouped
+    after an attempt, so its saved number may be another unit's by now. None when no
+    unit has just those words any more."""
+    said = transcript.normalise(record.get("text", ""))
+    away = [
+        (abs(unit["start"] - record.get("start", 0.0)), i)
+        for i, unit in enumerate(timed)
+        if transcript.same_word(transcript.normalise(unit["text"]), said)
+    ]
+    off, unit = min(away, default=(MOVED, None))
+    return unit if off < MOVED else None
 
 
 def create_app(
@@ -300,8 +314,7 @@ def create_app(
                 ceiling = pair_ceiling(meta["id"], take.formant_ceiling)
                 target = steady_target(meta["id"], ceiling)
                 said, timed = target_words(meta["id"], target)
-                heard = (record.get("line") or {}).get("take")
-                words = heard.split() if heard else transcript.transcribe(take.y)
+                words = transcript.transcribe(take.y)
                 voice_id = meta.get("voice_id")
                 usual = (typical_pitch(voice_id), my_pitch(voice_id, take.median_f0))
                 steadied_take = steadied(take, ceiling)
@@ -327,12 +340,10 @@ def create_app(
                 _, timed = target_words(meta["id"], target)
                 word = attempted_word(record, timed)
                 if word is None:
-                    # The line's words were regrouped and no unit holds this
-                    # attempt any more; the page doesn't show it either.
-                    continue
+                    continue  # the line was regrouped; the page doesn't show it either
                 audio = load(store.drill_audio(meta["id"], record["id"]))
                 attempt = analyze(audio, ceiling, trim=False)
-                result = word_drill(target, word, attempt)
+                result = word_drill(target, timed[word], attempt)
             except Exception as exc:  # noqa: BLE001
                 print(
                     f"Couldn't measure trainer attempt {record.get('id')} again: {exc!r}",
@@ -388,10 +399,10 @@ def create_app(
                 # Its lines don't read, after a power cut say: the job finds them again.
                 redo = sources.can_retry(store.source_dir(meta["id"]), meta)
             else:
-                # From before speakers were found: the job finds them, keeping the lines.
+                # From before Echo told people apart: the job does, keeping the lines.
                 redo = any("speaker" not in r for r in rows)
             if redo:
-                meta = store.update_source(meta["id"], status="queued", attempts=0)
+                meta = store.update_source(meta["id"], status="queued", attempts=0, again=True)
         start_job(meta)
 
     # --- ERRORS AND CACHING ---
@@ -522,11 +533,11 @@ def create_app(
         pitches = []
         for s in store.list_sources() if recordings is None else recordings:
             if s.get("voice_id") == voice_id and s["status"] == "ready":
-                chosen = s.get("speaker") or 0
+                who = sources.chosen(s)
                 pitches += [
                     r["pitch"]
                     for r in store.source_lines(s["id"]) or []
-                    if r.get("speaker") in (None, chosen) and r["pitch"]
+                    if r["pitch"] and sources.is_theirs(r, who)
                 ]
         return float(np.median(pitches)) if len(pitches) >= 5 else None
 
@@ -577,14 +588,18 @@ def create_app(
         out once and kept with the clip. The words can be corrected by hand;
         the units stay as heard, for the word-by-word comparison."""
         meta = store.target_meta(target_id)
-        if meta.get("word_times") is None:  # targets from before timings were kept
+        if meta.get("words_v") != transcript.WORDS_VERSION:
+            # Heard by an earlier version, so heard again; words corrected by hand stay.
             timed = transcript.transcribe_timed(voice.y)
-            words = meta["words"] if meta.get("words") is not None else [w["text"] for w in timed]
-            meta = store.update_target(target_id, words=words, word_times=timed)
-        elif meta["word_times"] and not all(w.get("refined") for w in meta["word_times"]):
-            # Timings from before word edges were moved onto the audio.
-            refined = transcript.refine_word_times(voice.y, meta["word_times"])
-            meta = store.update_target(target_id, word_times=refined)
+            before = [w["text"] for w in meta.get("word_times") or []]
+            corrected = meta.get("words") is not None and meta["words"] != before
+            meta = store.update_target(
+                target_id,
+                words=meta["words"] if corrected else [w["text"] for w in timed],
+                word_times=timed,
+                words_v=transcript.WORDS_VERSION,
+                units_v=None,
+            )
         if meta.get("units_v") != transcript.UNITS_VERSION:
             units = transcript.speech_units(voice.y, meta["word_times"])
             meta = store.update_target(target_id, units=units, units_v=transcript.UNITS_VERSION)
@@ -653,6 +668,7 @@ def create_app(
             [w["text"] for w in timed],
             original,
             word_times=timed,
+            words_v=transcript.WORDS_VERSION,
             source=recording and recording["id"],
             voice_name=recording and recording["name"],
             line_start=line_start if recording else None,
@@ -833,8 +849,14 @@ def create_app(
 
     @app.get("/api/targets/{target_id}/drills")
     def list_drills(target_id: str) -> list[dict]:
-        """Every trainer attempt on the line, oldest first."""
-        return store.list_drills(target_id)
+        """Every trainer attempt at a unit the line still has, oldest first, with
+        `word` the unit's number."""
+        records = store.list_drills(target_id)
+        if not records:
+            return []
+        _, timed = target_words(target_id, target_voice(target_id))
+        found = ((record, attempted_word(record, timed)) for record in records)
+        return [record | {"word": word} for record, word in found if word is not None]
 
     @app.get("/api/targets/{target_id}/drills/{drill_id}/audio")
     def drill_audio(target_id: str, drill_id: str) -> FileResponse:
@@ -905,47 +927,52 @@ def create_app(
     @app.get("/api/sources/{source_id}")
     def get_source(source_id: str) -> dict:
         """The recording, and once it's ready: its lines, the ones to start
-        with, the voice at a glance, and how your takes on it compare."""
+        with, the voice at a glance, and who speaks in it."""
         meta = start_job(store.source_meta(source_id))
         lines = store.source_lines(source_id) if meta["status"] == "ready" else None
+        who = sources.chosen(meta)
         extra = {
             "lines": lines,
             "suggested": [],
             "summary": None,
             "speakers": [],
-            "speaker": meta.get("speaker") or 0,
+            "chosen": sorted(who),
         }
         if lines:
-            chosen = extra["speaker"]
-            for row in lines:  # "other voice" means: not the speaker this voice is of
-                row["flags"] = sources.line_flags(row, chosen)
-            theirs = [r for r in lines if r.get("speaker") in (None, chosen)]
+            theirs = [r for r in lines if sources.is_theirs(r, who)]
             extra |= {
-                "suggested": sources.suggest(lines, speaker=chosen),
+                "suggested": sources.suggest(lines, who=who),
                 "summary": sources.summary(theirs),
-                "speakers": sources.speaker_summary(lines),
-                "good": sum(1 for r in lines if not r["flags"]),
+                "speakers": sources.people(lines),
+                "good": sum(1 for r in theirs if sources.is_clear(r)),
             }
+            for row in lines:  # `mine`: by the person the voice is of
+                row["mine"] = sources.is_theirs(row, who)
+                row["flags"] = [f for f in row["flags"] if f != "other voice"]
         return meta | extra
 
-    def recording_speakers(meta: dict) -> dict:
-        """A recording as the voice's page lists it, with who speaks in it."""
+    def recording_people(meta: dict) -> dict:
+        """A recording as the voice's page lists it, with who speaks in it. `older`: an
+        earlier version of Echo told its people apart, and it can be done again."""
         lines = store.source_lines(meta["id"]) if meta["status"] == "ready" else None
-        found = sources.speaker_summary(lines) if lines else []
-        for s in found:
-            row = lines[s.pop("sample")]
-            s["sample"] = {"start": row["start"], "end": row["end"], "text": row["text"]}
+        found = sources.people(lines) if lines else []
+        for person in found:
+            person["samples"] = [
+                {key: lines[i][key] for key in ("start", "end", "text")} for i in person["samples"]
+            ]
         again = meta["status"] == "failed" and sources.can_retry(store.source_dir(meta["id"]), meta)
         return meta | {
             "speakers": found,
-            "speaker": meta.get("speaker") or 0,
+            "chosen": sorted(sources.chosen(meta)),
             "can_retry": again,
+            "older": any("overlap" not in r for r in lines or []),
         }
 
     @app.patch("/api/sources/{source_id}")
     def edit_source(source_id: str, body: JsonBody) -> dict:
-        """Change a recording: `link`, the video it came from (for a file
-        that was downloaded elsewhere), or `speaker`."""
+        """Change a recording: `link`, the video it came from (for a file that was
+        downloaded elsewhere); `speaker`, which of its people the voice is of; or `also`,
+        others who are that same person after all. Returns it as the voice's page lists it."""
         meta = store.source_meta(source_id)
         if "link" in body:
             url = str(body["link"]).strip()
@@ -956,48 +983,58 @@ def create_app(
             except sources.SourceError as exc:
                 raise HTTPException(422, str(exc)) from exc
             meta = store.update_source(source_id, link=url, title=title, channel=channel)
-            if "speaker" not in body:
-                return {"recording": recording_speakers(meta), "removed": 0, "added": []}
-        return choose_speaker(meta, number(body, "speaker", meta.get("speaker") or 0))
+        if "speaker" in body:
+            meta = choose_person(meta, person_in(meta, body.get("speaker")))
+        elif "also" in body:
+            also = {person_in(meta, k) for k in list(body["also"] or [])}
+            meta = store.update_source(source_id, also=sorted(also - {meta.get("speaker") or 0}))
+        return recording_people(meta)
 
-    def choose_speaker(meta: dict, speaker: int) -> dict:
-        """Which speaker of the recording its voice is of. Lines Echo picked
-        from the old one, and never practised, are swapped for the new one's."""
-        # 1. The speaker, if the recording has one by that number.
-        source_id = meta["id"]
-        lines = store.source_lines(source_id) or []
-        if speaker not in {r.get("speaker") for r in lines}:
-            raise HTTPException(422, "There's no such speaker in that recording.")
-        meta = store.update_source(source_id, speaker=speaker)
-        # 2. Remove the lines Echo picked from this recording that were never practised.
-        removed = 0
-        for line in voice_lines(meta["voice_id"]):
-            # Practised: it has takes, or attempts in the trainer.
-            practised = line.get("takes") or store.list_drills(line["id"])
-            if line.get("source") == source_id and line.get("auto") and not practised:
-                store.delete_target(line["id"])
-                forget(line["id"])
-                removed += 1
-        # 3. Pick the best lines again.
-        added = autopick.pick(store, meta["voice_id"])
-        return {"recording": recording_speakers(meta), "removed": removed, "added": added}
+    def person_in(meta: dict, value) -> int:
+        """The number of one of a finished recording's people; 422 if it has nobody by that
+        number, 409 if it isn't finished."""
+        if meta["status"] != "ready":
+            raise HTTPException(409, "That recording is still being processed.")
+        speaker = number({"speaker": value}, "speaker", None)
+        if speaker not in {r.get("speaker") for r in store.source_lines(meta["id"]) or []}:
+            raise HTTPException(422, "There's nobody by that number in that recording.")
+        return speaker
+
+    def choose_person(meta: dict, speaker: int) -> dict:
+        """Make the recording's voice this person's. Its job picks their best lines, and
+        removes the ones Echo picked for somebody else that were never practised."""
+        choice = {"speaker": speaker, "also": [], "choose": False, "matched": False}
+        return process_again(meta["id"], "picking", **choice)
+
+    def process_again(source_id: str, step: str, **fields) -> dict:
+        """Start a finished recording's job again, with these fields of it set. `step`: the
+        status it will soon have, which the page shows until then."""
+        meta = store.update_source(source_id, status=step, progress=None, attempts=0, **fields)
+        return start_job(meta)
+
+    @app.post("/api/sources/{source_id}/people")
+    def find_people_again(source_id: str) -> dict:
+        """Work out again who says each line of a recording that an earlier version of Echo
+        split, which told people apart less well. The lines stay as they are."""
+        meta = store.source_meta(source_id)
+        if meta["status"] != "ready":
+            raise HTTPException(409, "That recording is still being processed.")
+        if not (store.source_dir(source_id) / sources.AUDIO).is_file():
+            raise HTTPException(409, "The sound of that recording is gone.")
+        choice = {"speaker": None, "also": [], "choose": False, "matched": False}
+        return recording_people(process_again(source_id, "speakers", again=True, **choice))
 
     @app.post("/api/sources/{source_id}/split", status_code=201)
-    def split_speaker(source_id: str, body: JsonBody) -> dict:
-        """Make one speaker of a recording into a voice of its own: a copy of
-        the recording for the new voice, with that speaker chosen, and its best
-        lines picked."""
-        # 1. The speaker, and a voice for them.
+    def split_person(source_id: str, body: JsonBody) -> dict:
+        """Make one person in a recording a voice of their own: the recording again, for the new
+        voice, with them chosen. Its job picks their best lines."""
+        # 1. The person, and a voice for them.
         meta = store.source_meta(source_id)
-        speaker = number(body, "speaker", 0)
-        lines = store.source_lines(source_id) or []
-        if speaker not in {r.get("speaker") for r in lines}:
-            raise HTTPException(422, "There's no such speaker in that recording.")
-        name = str(body.get("name", "")).strip()[:80] or f"{meta['name']}, speaker {speaker + 1}"
+        speaker = person_in(meta, body.get("speaker", 0))
+        name = str(body.get("name", "")).strip()[:80] or f"{meta['name']}, person {speaker + 1}"
         voice = store.new_voice(name)
-        # 2. Copy the recording. "uploading" until the copy is whole: if the app
-        #    stops part-way, it is marked failed on the next start instead of
-        #    passing for ready.
+        # 2. The recording again. "uploading" until it is whole: if the app stops
+        #    part-way, it is marked failed on the next start instead of passing for ready.
         copy, folder = store.new_source(
             meta["name"],
             link=meta.get("link"),
@@ -1006,23 +1043,19 @@ def create_app(
         )
         old = store.source_dir(source_id)
         try:
-            for part in (sources.AUDIO, sources.LINES):
-                shutil.copy2(old / part, folder / part)
+            for part in (sources.PEOPLE, sources.LINES):
+                if (old / part).is_file():
+                    shutil.copy2(old / part, folder / part)
+            same_file(old / sources.AUDIO, folder / sources.AUDIO)
         except OSError as exc:
             store.delete_source(copy["id"])
             store.delete_voice(voice["id"])
             raise HTTPException(507, f"Couldn't copy the recording: {exc}") from exc
-        keep = {k: meta.get(k) for k in ("duration", "count", "title", "channel", "speakers")}
-        store.update_source(
-            copy["id"],
-            voice_id=voice["id"],
-            speaker=speaker,
-            status="ready",
-            **keep,
-        )
-        # 3. Pick the new voice's best lines.
-        added = autopick.pick(store, voice["id"])
-        return {"voice": voice_card(store.voice_meta(voice["id"])), "added": added}
+        # 3. Its job picks the new voice's best lines.
+        keep = {k: meta.get(k) for k in ("duration", "count", "title", "channel")}
+        store.update_source(copy["id"], voice_id=voice["id"], **keep)
+        choose_person(copy, speaker)
+        return {"voice": voice_card(store.voice_meta(voice["id"]))}
 
     @app.get("/api/sources/{source_id}/audio")
     def source_audio(source_id: str, start: float, end: float) -> Response:
@@ -1130,16 +1163,19 @@ def create_app(
         recordings: list[dict] | None = None,
     ) -> dict:
         """The voice as the list of voices shows it: how many lines and
-        recordings, its latest voice check's score and the one before, when it
-        was last practised, and the lines its voice check uses. `lines` (from
-        voice_lines) and `recordings` (every one) if they are at hand."""
+        recordings, whether it is still to be chosen whose voice it is (`choose`), its
+        latest voice check's score and the one before, when it was last practised, and the
+        lines its voice check uses. `lines` (from voice_lines) and `recordings` (every one) if
+        they are at hand."""
         recordings = store.list_sources() if recordings is None else recordings
         lines = voice_lines(meta["id"], recordings=recordings) if lines is None else lines
         checks = store.list_checks(meta["id"])
         practised = (line["last"] for line in lines if line.get("last"))
+        own = [s for s in recordings if s.get("voice_id") == meta["id"]]
         return meta | {
             "line_count": len(lines),
-            "recording_count": sum(1 for s in recordings if s.get("voice_id") == meta["id"]),
+            "recording_count": len(own),
+            "choose": any(s["status"] == "ready" and s.get("choose") for s in own),
             "score": checks[-1]["average"] if checks else None,
             "previous": checks[-2]["average"] if len(checks) > 1 else None,
             "checked": checks[-1]["created"] if checks else None,
@@ -1155,12 +1191,8 @@ def create_app(
         for s in recordings:
             if s["status"] != "ready":
                 continue
-            chosen = s.get("speaker") or 0  # only the speaker the voice is of
-            rows += [
-                r | {"flags": sources.line_flags(r, chosen)}
-                for r in store.source_lines(s["id"]) or []
-                if r.get("speaker") in (None, chosen)
-            ]
+            who = sources.chosen(s)  # only the person the voice is of
+            rows += [r for r in store.source_lines(s["id"]) or [] if sources.is_theirs(r, who)]
         if rows:
             return sources.summary(rows)
         pitches = [line["median_f0"] for line in lines if line.get("median_f0")]
@@ -1243,7 +1275,7 @@ def create_app(
             if line.get("gender") is not None and not line.get("pitch_suspect")
         ]
         recordings = [
-            recording_speakers(start_job(s)) for s in every if s.get("voice_id") == voice_id
+            recording_people(start_job(s)) for s in every if s.get("voice_id") == voice_id
         ]
         checks = store.list_checks(voice_id)
         history = [{k: c[k] for k in ("id", "created", "average", "low", "high")} for c in checks]

@@ -10,16 +10,19 @@ source, Echo runs as a page in a browser instead.
 
 [Project page](https://maymeridian.dev/projects/echo/) · [User guide](docs/guide.md) · [Method and validation](docs/method.md) · [Changelog](CHANGELOG.md) · MIT licence
 
-<img src="https://maymeridian.dev/projects/echo/img/line-dark.webp" alt="A take's result in Echo: the target's pitch line with the take's drawn over it, a score of 44 out of 100, and the six parts that make it up" width="560">
+<img src="https://maymeridian.dev/projects/echo/img/line-dark.webp?v=4" alt="A take's result in Echo: the target's pitch line with the take's drawn over it, a score of 42 out of 100, and the six parts that make it up" width="560">
 
 *Figure 1. A scored take: the target's pitch contour with the take's drawn
-over it, the headline score (44) and the six part scores.*
+over it, the headline score (42) and the six part scores.*
 
 ## What it does
 
 - **Practice lines from a recording.** Echo transcribes a YouTube link or an
-  uploaded file with Whisper, a speech recogniser; splits the speech into
-  lines; separates the speakers; and selects five lines suited to practice.
+  uploaded file, splits the speech into lines, and selects five suited to
+  practice.
+- **Recordings of several people.** In an interview, a podcast or a
+  compilation, Echo works out who says each line, plays samples of each person,
+  and asks whose voice to practise.
 - **A six-part score:** voice, pitch, melody, resonance, articulation and
   rhythm (defined under [Scoring](#scoring)), each calibrated on recordings
   with known answers.
@@ -38,7 +41,7 @@ over it, the headline score (44) and the six part scores.*
 
 The app requires 64-bit Windows 11, or Windows 10 version 1809 or later.
 
-1. Download `Echo-<version>-setup.exe` (about 400 MB) from the
+1. Download `Echo-<version>-setup.exe` (about 560 MB) from the
    [latest release](https://github.com/maymeridian/Echo/releases/latest) and
    open it. It installs Echo for the current user and needs no administrator
    rights.
@@ -48,17 +51,16 @@ The app requires 64-bit Windows 11, or Windows 10 version 1809 or later.
    can be checked.
 3. Open **Echo** from the Start menu.
 
-The app contains Python 3.12, Echo with its libraries, the three models, Deno
+The app contains Python 3.12, Echo with its libraries, the five models, Deno
 (the JavaScript runtime yt-dlp needs for YouTube links) and the Microsoft C++
-runtime, and occupies about 1.0 GB. It needs an internet connection only to
+runtime, and occupies about 1.3 GB. It needs an internet connection only to
 download a video from a link. Its window uses the Microsoft Edge WebView2
 Runtime, which is part of Windows 11 and present on most Windows 10 computers;
 if it is missing, Echo offers Microsoft's download.
 
-Voices and takes are kept in `%LOCALAPPDATA%\Echo\data`. The Windows download
-of 1.1.2 used the same folder, so the app finds the voices made with it.
-Installing a later version replaces the program and keeps this folder.
-Removing Echo (**Settings › Apps › Installed apps**) asks whether to delete it.
+Voices and takes are kept in `%LOCALAPPDATA%\Echo\data`. Installing a later
+version replaces the program and keeps this folder. Removing Echo
+(**Settings › Apps › Installed apps**) asks whether to delete it.
 
 ### From source
 
@@ -74,9 +76,9 @@ python -m venv .venv
 .venv/bin/echo-voice serve                       # Windows: .\.venv\Scripts\echo-voice serve
 ```
 
-Then open http://127.0.0.1:8000. On first use Echo downloads three models,
-about 230 MB in total. The speaker and vocal-separation models are checked
-against pinned SHA-256 hashes; Whisper is downloaded from Hugging Face.
+Then open http://127.0.0.1:8000. On first use Echo downloads five models,
+about 410 MB in total. Four are checked against pinned SHA-256 hashes; the
+fifth, Whisper, is downloaded from Hugging Face.
 
 ### Network access
 
@@ -100,7 +102,9 @@ result of one take as JSON.
 ## Usage
 
 1. Paste a YouTube link on the first screen. Echo builds a voice with five
-   practice lines (about 75 s for a 25-minute video).
+   practice lines; for a 15-minute talk that took 51 s on a desktop computer,
+   besides the download. If several people speak in the video, choose whose
+   voice to practise.
 2. Select the microphone in the sidebar.
 3. Open a line, listen to it, and use **Warm up** to find its pitch.
 4. Press **Record a take** or the space bar. Recording stops about one second
@@ -113,9 +117,9 @@ The [user guide](docs/guide.md) describes every screen.
 ## Scoring
 
 The take is first aligned with the target by dynamic time warping (DTW) over
-the frames of Whisper's encoder, so that each moment of the take is compared
-with the same moment of the target. Both recordings must therefore contain the
-same words.
+the frames of the encoder of Whisper, a speech recogniser, so that each moment
+of the take is compared with the same moment of the target. Both recordings must
+therefore contain the same words.
 
 | Part | Weight | Measures |
 | --- | --- | --- |
@@ -142,7 +146,9 @@ A gender estimate and a vocal-fry estimate are shown but not counted. The
 | Ranking strangers as listeners do | VoxSim test split [3], 2,775 pairs | Spearman correlation 0.62 on different-speaker pairs (speaker model alone: 0.15) |
 | Pitch against a laryngograph | PTDB-TUG [4] | 2.1% of frames more than 20% off |
 | Formants against hand-measured vowels | Hillenbrand et al. (1995) [5] | 1.5% of F2 and 2.8% of F3 values more than 15% off |
-| Speaker separation | 330 recordings of one to four speakers (VCC2018, VoxCeleb1) | Speaker count and every line's speaker correct |
+| Who says each line, two to four people | 125 videos from MSDWild [6] | 96.1% of lines given to the right person (version 1.2.0: 72.3%) |
+| Who says each line, three to nine people | 37 videos from MSDWild | 86.1% (version 1.2.0: 62.3%) |
+| Words of long recordings | 83 podcasts, talks and monologues | 4.5% to 13.6% of words wrong, depending on the kind |
 
 The [method](docs/method.md) gives the full results and the procedure behind
 each.
@@ -158,6 +164,8 @@ each.
   answers but have not been compared with listeners' judgements of
   impressions; no public listening test of impressions exists.
 - English only.
+- In a recording of several people, somebody who says only a few words, or
+  speaks mostly at the same time as others, may be missed.
 - The Windows app has been tested on Windows 11 only.
 
 ## Command-line interface
@@ -199,9 +207,10 @@ the models, WebView2's libraries and Echo's libraries
 
 ## Licence and credits
 
-MIT ([LICENSE](LICENSE)). The models have their own licences: WeSpeaker
+MIT ([LICENSE](LICENSE)). The models have their own licences: Parakeet TDT-CTC
+110M (speech recognition), Nemotron-3-Diarization (who speaks when), WeSpeaker
 ResNet34-LM (speaker embeddings), UVR-MDX-NET Voc_FT (vocal separation) and
-Whisper base.en (speech recognition). The Windows app contains them; an
+Whisper base.en (alignment and Articulation). The Windows app contains them; an
 installation from source downloads them on first use. The fitted values
 in `src/echo_voice/` come from RAVDESS (CC BY-NC-SA 4.0), VoxSim and VCC2018
 (CC BY 4.0), PTDB-TUG and Hillenbrand et al. (1995); none of their recordings
@@ -228,3 +237,5 @@ each under its own licence; its `THIRD-PARTY-NOTICES.txt` lists them.
    Acoustic characteristics of American English vowels. *Journal of the
    Acoustical Society of America* 97(5). Data:
    https://github.com/santiagobarreda/hillenbrand_et_al_1995
+6. Liu, T. et al. (2022). MSDWild: multi-modal speaker diarization dataset in
+   the wild. *Interspeech 2022*. https://x-lance.github.io/MSDWILD/

@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Echo</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect x='1' y='6' width='2' height='4' rx='1' fill='%23d0440e'/%3E%3Crect x='5' y='3' width='2' height='10' rx='1' fill='%23d0440e'/%3E%3Crect x='9' y='1' width='2' height='14' rx='1' fill='%23d0440e'/%3E%3Crect x='13' y='5' width='2' height='6' rx='1' fill='%23d0440e'/%3E%3C/svg%3E">
+  <script src="theme.js"></script>
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -38,6 +39,9 @@
         <p id="mic-note" class="fine" role="status"></p>
         <button id="mic-settings" class="btn small" type="button" hidden>Open microphone settings</button>
         <label class="auto-stop" title="A take ends about a second after your last word. The button and Space still stop it at any moment."><input id="auto-stop" type="checkbox" checked> Stop a take when I finish speaking</label>
+        <label class="appearance">Appearance
+          <select id="appearance"><option value="dark">Dark</option><option value="light">Light</option><option value="system">Same as system</option></select>
+        </label>
       </div>
       <p class="fine sidebar-foot">A voice is one person or character: the lines you practise, the recordings they came from, and your voice score across them. <span id="version" class="version"></span></p>
     </aside>
@@ -54,7 +58,7 @@
           <button class="record" type="submit">Start</button>
         </form>
         <ol class="steps">
-          <li><span><b>Echo gets the voice lines:</b> it downloads the video, splits it into lines, works out who's speaking, and picks the best lines of the main voice.</span></li>
+          <li><span><b>Echo gets the voice lines:</b> it downloads the video, splits it into lines, works out who's speaking, and picks the best lines. With several people in it, it asks whose voice you want.</span></li>
           <li><span><b>Practise lines</b> one at a time. A coach says what to fix after each take.</span></li>
           <li><span><b>Run a voice check:</b> several lines, one take each, averaged into your voice score. One line can be luck; several show the impression holds.</span></li>
         </ol>
@@ -101,6 +105,15 @@
           </div>
         </header>
         <section id="voice-progress" class="card progress-card" hidden aria-live="polite"></section>
+        <section id="choose-card" class="card choose-card" hidden aria-labelledby="choose-head">
+          <h2 id="choose-head">Whose voice do you want to practise?</h2>
+          <p class="fine">Play a few lines of each person, then choose one: Echo picks their best lines. The others can have voices of their own later.</p>
+          <div class="choose-name">
+            <label for="choose-name">Name of this voice</label>
+            <input id="choose-name" type="text" maxlength="80">
+          </div>
+          <div id="choose-list" class="choose-list"></div>
+        </section>
         <div id="voice-tabs" class="tabs" role="tablist" aria-label="This voice">
           <button type="button" role="tab" data-tab="practise" aria-selected="true">Practise</button>
           <button type="button" role="tab" data-tab="progress" aria-selected="false">Progress</button>
@@ -183,7 +196,7 @@
           <button id="delete-source" class="link" type="button">Delete</button>
         </header>
         <p id="source-status" class="source-status"></p>
-        <p id="source-speakers" class="source-speakers" hidden></p>
+        <p id="source-people" class="source-people" hidden></p>
         <section id="suggested-wrap" class="suggested-wrap" hidden>
           <h3>Start with these</h3>
           <p class="fine">Clear, typical of the voice, and about 3 seconds long: long enough to have a tune, short enough to hold in your head.</p>
@@ -192,7 +205,8 @@
         <h3 id="all-lines-head" class="all-lines-head" hidden>All lines</h3>
         <div id="source-tools" class="source-tools" hidden>
           <input id="line-search" type="search" placeholder="Find words" aria-label="Find words in the lines">
-          <label class="fine"><input id="only-good" type="checkbox" checked> Hide whispered, unclear and other voices</label>
+          <label id="line-who-box" class="fine" hidden>Lines by <select id="line-who"></select></label>
+          <label class="fine"><input id="only-good" type="checkbox" checked> Hide whispered, unclear and talked-over lines</label>
         </div>
         <ol id="lines" class="lines"></ol>
       </section>

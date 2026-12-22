@@ -18,24 +18,16 @@ from __future__ import annotations
 
 import json
 import random
-import sys
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 import numpy as np
 
+from echo_voice.priority import lower_priority
+
 ROOT = Path(__file__).resolve().parents[1]  # the repository
 CACHE = ROOT / "cache"  # where the corpora are downloaded
 OUT = ROOT / "src" / "echo_voice" / "gender_model.json"  # the model this writes
-
-
-def _low_priority():
-    """Pool initializer: run workers below normal priority on Windows (0x4000 is
-    BELOW_NORMAL_PRIORITY_CLASS), so the machine stays usable."""
-    if sys.platform == "win32":
-        import ctypes
-
-        ctypes.windll.kernel32.SetPriorityClass(ctypes.windll.kernel32.GetCurrentProcess(), 0x4000)
 
 
 def _features(item):
@@ -78,7 +70,7 @@ def main() -> None:
 
     # 1. Measure every clip, in 6 worker processes.
     items = files()
-    with ProcessPoolExecutor(6, initializer=_low_priority) as pool:
+    with ProcessPoolExecutor(6, initializer=lower_priority) as pool:
         rows = [r for r in pool.map(_features, items, chunksize=4) if r is not None]
     print(f"{len(rows)} of {len(items)} clips measured")
     corpus = np.array([r[0] for r in rows])

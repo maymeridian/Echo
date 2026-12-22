@@ -3,32 +3,45 @@ tests/test_sources.py
 Author: maymeridian
 Description: Tests for long recordings split into lines (sources.py), and the voices they make.
              - Splitting a transcript's words into lines, and padding each line's span.
-             - The background job on real speech, its speakers, and the lines it suggests.
+             - The background job on real speech, who says each line, and the lines it suggests.
              - Naming a voice from a link, and cutting a line that starts mid-sentence.
 '''
 
 import json
 import threading
 import time
+from itertools import groupby
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 import soundfile as sf
-from synth import SR, compilation
+from synth import ARCTIC, SR, TWO_PEOPLE, compilation
 
-from echo_voice import sources
+from echo_voice import diarize, identity, sources, speakers
 from echo_voice.store import Store
 
 
 def words(*spec):
-    """(text, start, end) triples to Whisper-style words."""
+    """(text, start, end) triples as a recogniser's words."""
     return [{"text": t, "start": a, "end": b, "p": 0.9} for t, a, b in spec]
 
 
 def texts(lines):
     """Each line's words joined back into its text."""
     return [" ".join(w["text"] for w in line) for line in lines]
+
+
+def by(people, said):
+    """The words `said`, each with the person who says it."""
+    return [w | {"who": person} for w, person in zip(said, people, strict=True)]
+
+
+def one_person(seconds):
+    """Who speaks when in a recording of this many seconds in which one person never stops."""
+    chances = np.zeros((int(seconds * speakers.FRAMES), diarize.PEOPLE), dtype=np.float32)
+    chances[:, 0] = 1.0
+    return speakers.Speech([(0, chances)], [{0: 0}], np.eye(1, identity.SIZE))
 
 
 # --- SPLITTING WORDS INTO LINES ---
@@ -71,12 +84,26 @@ def test_a_long_sentence_is_split_at_a_comma_near_the_middle():
     assert all(line[-1]["end"] - line[0]["start"] <= sources.MAX_LINE for line in lines)
 
 
-def test_mumbles_too_short_to_practise_are_dropped():
-    """A line too short to practise, such as "Hm.", is left out."""
-    lines = sources.split_lines(
-        words(("Hm.", 0.0, 0.3), ("I", 2.0, 2.2), ("see", 2.2, 2.5), ("now.", 2.5, 3.0))
+def test_a_line_ends_where_another_person_starts():
+    """One line never has words by two people in it, even with no pause or full stop between."""
+    said = words(
+        ("So", 0.0, 0.2),
+        ("we", 0.2, 0.4),
+        ("went", 0.4, 0.7),
+        ("straight", 0.7, 1.1),
+        ("home", 1.1, 1.4),
     )
-    assert texts(lines) == ["I see now."]
+    assert texts(sources.split_lines(by((0, 0, 0, 1, 1), said))) == ["So we went", "straight home"]
+    assert texts(sources.split_lines(by((0,) * 5, said))) == ["So we went straight home"]
+
+
+def test_mumbles_too_short_to_practise_are_left_out():
+    """A line too short to practise, such as "Hm.", is left out, and the line after it still
+    starts no earlier than halfway between the two."""
+    said = words(("Hm.", 1.4, 1.7), ("I", 2.0, 2.2), ("see", 2.2, 2.5), ("now.", 2.5, 3.0))
+    lines = sources.split_lines(by((0,) * 4, said))
+    rows = sources.measure(np.zeros(4 * SR, dtype=np.float32), lines, one_person(4))
+    assert [(r["text"], r["start"]) for r in rows] == [("I see now.", 1.85)]
 
 
 def test_spans_pad_the_words_without_overlapping():
@@ -90,12 +117,12 @@ def test_spans_pad_the_words_without_overlapping():
 
 
 def test_flags():
-    """A line is flagged as whispered, another voice or unclear from its measures."""
-    row = {"voiced": 0.5, "same_voice": 0.8, "confidence": 0.9}
+    """A line is flagged for whatever its measures say is wrong with it."""
+    row = {"voiced": 0.5, "confidence": 0.9, "speaker": 0, "overlap": 0.0}
     assert sources.flags(row) == []
     assert sources.flags(row | {"voiced": 0.1}) == ["whispered"]
-    assert sources.flags(row | {"same_voice": 0.1, "confidence": 0.3}) == ["other voice", "unclear"]
-    assert sources.flags(row | {"same_voice": None}) == []  # too short to check
+    assert sources.flags(row | {"overlap": 0.3, "confidence": 0.7}) == ["unclear", "talked over"]
+    assert sources.flags(row | {"speaker": None}) == ["unsure who"]
 
 
 # --- READING A FILE, AND THE JOB ---
@@ -122,8 +149,9 @@ def test_unreadable_files_are_reported(tmp_path):
         sources.decode(path, tmp_path / "out.flac")
 
 
-def test_the_job_finds_each_line_and_the_odd_voice_out(tmp_path):
-    """The job splits a compilation into its lines, and flags slt's among bdl's as another voice."""
+def test_the_job_finds_each_line_and_who_says_it(tmp_path):
+    """The job splits a compilation into its lines, and says which are by bdl and which by slt.
+    Either could be meant, so whose voice it is waits to be chosen, and no line is picked."""
     # 1. Run the job on four lines by bdl and one by slt.
     path = tmp_path / "lines.wav"
     sf.write(path, compilation(), SR, subtype="PCM_16")
@@ -131,19 +159,20 @@ def test_the_job_finds_each_line_and_the_odd_voice_out(tmp_path):
     meta, folder = store.new_source("Compilation", file=str(path))
     assert sources.run(folder) == 0
 
-    # 2. The lines it found.
+    # 2. The lines it found: one for each clip.
     meta = store.source_meta(meta["id"])
-    # Whisper on the CPU sometimes ends a sentence at "Tom" in bdl's a0002, so 5 to 7 lines.
-    assert meta["status"] == "ready" and 5 <= meta["count"] <= 7
+    assert meta["status"] == "ready" and meta["count"] == 5
     rows = json.loads((folder / sources.LINES).read_text("utf-8"))
-    # ARCTIC a0001 is "Author of the danger trail, Philip Steels, etc." Whisper
-    # on the CPU isn't exactly repeatable: the name comes back spelled several ways.
-    assert "danger trail" in rows[0]["text"].lower()
-    # slt, a woman, among bdl's lines; "unclear" depends on Whisper's run.
-    assert ["other voice" in r["flags"] for r in rows] == [False] * (len(rows) - 1) + [True]
-    assert all(r["voiced"] > 0.4 and "whispered" not in r["flags"] for r in rows)
+    # ARCTIC a0001 is "Author of the danger trail, Philip Steels, etc."
+    assert rows[0]["text"].startswith("Author of the Danger Trail, Philip Steels")
+    assert [r["speaker"] for r in rows] == [0] * 4 + [1]  # slt's line is the last
+    assert all(r["voiced"] > 0.4 and not r["flags"] for r in rows)
 
-    # 3. The file is left where it was, and the job is over.
+    # 3. Whose voice it is.
+    assert meta["choose"] and meta.get("speaker") is None and not store.list_targets()
+    assert len(json.loads((folder / sources.PEOPLE).read_text("utf-8"))) == 2
+
+    # 4. The file is left where it was, and the job is over.
     assert path.is_file()  # a file on this computer is read, not moved
     assert not sources.job_running(folder)
 
@@ -176,54 +205,29 @@ def test_an_upload_that_does_not_read_is_not_kept(tmp_path):
     assert sources.run(folder) == 1 and mine.is_file()
 
 
-def test_a_long_recording_is_transcribed_in_pieces_cut_where_it_is_quiet(monkeypatch):
-    """A recording over PIECE long is transcribed in pieces, each cut at the quietest moment
-    of the time before its end, and its words are timed from the recording's start."""
-    # 1. 25 s of noise with quiet from 8.0 to 9.0 s and from 16.5 to 17.5 s; pieces of 10 s.
-    monkeypatch.setattr(sources, "PIECE", 10)
-    monkeypatch.setattr(sources, "CUT_SEARCH", 4)
-    y = np.random.default_rng(0).normal(0, 0.1, 25 * SR).astype(np.float32)
-    for start in (8.0, 16.5):
-        y[int(start * SR) : int((start + 1) * SR)] *= 0.01
-    cuts = [round(first / SR, 2) for first, _ in sources.pieces(y)]
-    assert cuts[0] == 0 and 8.0 < cuts[1] < 9.0 and 16.5 < cuts[2] < 17.5
-    assert [last for _, last in sources.pieces(y)] == [
-        *(first for first, _ in sources.pieces(y)[1:]),
-        len(y),
-    ]
-    assert sources.pieces(y[: 10 * SR]) == [(0, 10 * SR)]
-
-    # 2. A recogniser that hears one word, half a second into whatever it is given.
-    class Recogniser:
-        """Stands in for Whisper."""
-
-        def transcribe(self, clip, **options):
-            """One segment of one word."""
-            said = SimpleNamespace(word=" ready", start=0.5, end=0.9, probability=0.9)
-            return [SimpleNamespace(end=len(clip) / SR, words=[said])], None
-
-    monkeypatch.setattr("echo_voice.line.load_model", lambda threads: Recogniser())
-    shares = []
-    heard = sources.transcribe_words(y, shares.append)
-    assert [w["start"] for w in heard] == pytest.approx([c + 0.5 for c in cuts], abs=0.01)
-    assert shares == sorted(shares) and shares[-1] == 1.0
-
-
 # --- SUGGESTIONS, THE VOICE AT A GLANCE, AND OLDER LINES ---
 
 
-def row(text, start, end, voiced=0.5, confidence=0.9, same_voice=0.8, flags=(), pitch=200):
-    """A line as the job saves it: clear, voiced and the voice's own unless told otherwise."""
+def row(text, start, end, voiced=0.5, confidence=0.9, flags=(), pitch=200, speaker=0, overlap=0.0):
+    """A line as the job saves it: clear, voiced and by person 0 alone unless told otherwise."""
     return {
         "text": text,
         "start": start,
         "end": end,
         "voiced": voiced,
         "confidence": confidence,
-        "same_voice": same_voice,
         "flags": list(flags),
         "pitch": pitch,
+        "speaker": speaker,
+        "heard": 0.9,
+        "overlap": overlap,
     }
+
+
+def older(line):
+    """The line as versions before 1.3 saved it: with how alike its voice is to most of the
+    recording's, and not how clearly anybody is heard in it."""
+    return {k: v for k, v in line.items() if k not in ("heard", "overlap")} | {"same_voice": 0.8}
 
 
 def test_suggested_lines_are_clean_mid_length_and_clearly_voiced():
@@ -240,12 +244,40 @@ def test_suggested_lines_are_clean_mid_length_and_clearly_voiced():
     assert set(picks) == {1, 4, 5} and picks[-1] == 4  # the breathy one ranks last
 
 
+def test_suggested_lines_are_the_persons_own_and_not_talked_over():
+    """Suggestions are by the people asked for, and the more somebody else is heard in a line
+    the lower it ranks. A line that may be anyone's is nobody's."""
+    rows = [
+        row("One of the lines by the first.", 0, 3.5, overlap=0.08),
+        row("Another of the lines by the first.", 4, 7.5),
+        row("This is a line by the second.", 8, 11.5, speaker=1),
+        row("Nobody knows who says this line.", 12, 15.5, speaker=None, flags=["unsure who"]),
+        row("The first and the second at once.", 16, 19.5, overlap=0.4, flags=["talked over"]),
+    ]
+    assert sources.suggest(rows) == [1, 0] and sources.suggest(rows, who={1}) == [2]
+    assert set(sources.suggest(rows, who={0, 1})) == {0, 1, 2} and not sources.suggest(rows, who=())
+
+
+def test_lines_split_by_an_earlier_version_still_count():
+    """A line from before 1.3 that was too short to judge counts as the voice's, unless it was
+    said to be another's; so does every line from before people were told apart at all."""
+    rows = [older(row(f"This is line number {i}.", 4 * i, 4 * i + 3.5)) for i in range(4)]
+    rows[1] |= {"speaker": None}
+    rows[2] |= {"speaker": None, "flags": ["other voice"]}
+    rows[3] |= {"speaker": 1, "flags": ["other voice"]}
+    assert set(sources.suggest(rows)) == {0, 1} and set(sources.suggest(rows, who={1})) == {1, 3}
+    for line in rows:
+        del line["speaker"]
+    assert set(sources.suggest(rows)) == {0, 1} and not sources.people(rows)
+
+
 def test_the_voice_at_a_glance():
-    """The summary gives the voice's pitch, range, speaking rate and voicing from its own lines."""
+    """The summary gives the voice's pitch, range, speaking rate and voicing, from lines with
+    nothing wrong with them."""
     rows = [row(f"line number {i} here", 4 * i, 4 * i + 3, pitch=180 + 5 * i) for i in range(10)]
-    rows.append(row("someone else entirely", 50, 53, pitch=100, flags=["other voice"]))
+    rows.append(row("two people at the same time", 50, 53, pitch=100, flags=["talked over"]))
     s = sources.summary(rows)
-    assert s["pitch"] == 202 and s["low"] < s["pitch"] < s["high"]  # the other voice doesn't count
+    assert s["pitch"] == 202 and s["low"] < s["pitch"] < s["high"]  # the last one doesn't count
     # Four words in each 3 s line, less the padding around its words.
     assert s["rate"] == pytest.approx(4 / (3 - sources.LEAD - sources.TAIL), abs=0.1)
     assert s["voiced"] == 0.5
@@ -284,75 +316,116 @@ def test_suggestions_keep_to_the_voices_usual_pitch():
     assert len(picked) == 8 and not any("creaky" in t or "squeal" in t for t in picked)
 
 
-# --- SPEAKERS ---
-
-# bdl's four lines, then three by slt.
-TWO_SPEAKERS = ("bdl_arctic_a0001", "bdl_arctic_a0002") * 2 + ("slt_arctic_a0001",) * 3
+# --- THE PEOPLE IN A RECORDING ---
 
 
-def test_each_speaker_in_a_recording_is_found():
-    """Two speakers in one recording are told apart, and lines can be suggested for either."""
-    y = compilation(clips=TWO_SPEAKERS)
-    rows = sources.find_lines(y)
-    found = sources.speaker_summary(rows)
-    assert [s["lines"] for s in found][:1] == [len(rows) - 3] and len(found) == 2  # bdl talks most
-    assert [r["speaker"] for r in rows[-3:]] == [1, 1, 1]  # slt's three
-    assert found[1]["pitch"] > found[0]["pitch"] * 1.3  # a woman after a man
-    # Picking for slt: her lines, none of his.
-    assert {rows[i]["speaker"] for i in sources.suggest(rows, speaker=1)} == {1}
-    assert all(
-        sources.line_flags(r, 1) == (["other voice"] if r["speaker"] == 0 else [])
-        for r in rows
-        if r["voiced"] > 0.2
-    )
+def test_each_person_in_a_recording_is_found():
+    """Two people in one recording are told apart and numbered by how much they say, and lines
+    can be suggested for either."""
+    rows, voices = sources.find_lines(compilation(clips=TWO_PEOPLE))
+    bdl, slt = sources.people(rows)
+    assert len(voices) == 2 and (bdl["speaker"], slt["speaker"]) == (0, 1)
+    # bdl's a0002 can come out as two lines, one after the other.
+    assert [k for k, _ in groupby(r["speaker"] for r in rows)] == [0, 1, 0, 1, 0, 1, 0]
+    assert (bdl["lines"], slt["lines"]) == (len(rows) - 3, 3)
+    assert bdl["share"] > 0.5 > slt["share"] and bdl["share"] + slt["share"] == pytest.approx(1)
+    assert slt["pitch"] > bdl["pitch"] * 1.3  # a woman and a man
+    # The lines to know each by, and the ones to practise, are their own.
+    for person in (bdl, slt):
+        own = {person["speaker"]}
+        assert 1 <= len(person["samples"]) <= sources.SAMPLES
+        assert {rows[i]["speaker"] for i in person["samples"]} == own
+        assert {rows[i]["speaker"] for i in sources.suggest(rows, who=own)} == own
 
 
-def test_a_recording_from_before_speakers_gets_them_without_moving_its_lines(tmp_path):
-    """A recording split before speakers were told apart gets them, and keeps its lines' times."""
-    # 1. A recording split into lines, with the speakers taken out again.
-    path = tmp_path / "lines.wav"
-    sf.write(path, compilation(), SR, subtype="PCM_16")
+def test_people_in_an_older_recording_are_told_apart_without_moving_its_lines(tmp_path):
+    """A recording split by an earlier version, which took slt for bdl, is told apart again on
+    request: its lines keep their times and words, and none is transcribed again."""
+    # 1. The recording as the earlier version left it.
     store = Store(tmp_path / "data")
-    meta, folder = store.new_source("Old", file=str(path))
-    sources.run(folder)
-    rows = json.loads((folder / sources.LINES).read_text("utf-8"))
-    for r in rows:
-        del r["speaker"]
+    meta, folder = store.new_source("Old", file=str(tmp_path / "gone.wav"))
+    store.update_source(meta["id"], again=True)
+    sf.write(folder / sources.AUDIO, compilation(gap=1.0), SR)
+    rows, start = [], 0.0
+    for name in ("bdl_arctic_a0001", "bdl_arctic_a0002") * 2 + ("slt_arctic_a0001",):
+        end = start + sf.info(ARCTIC / f"{name}.wav").duration
+        rows.append(older(row(f"This is {name}.", round(start, 2), round(end, 2))))
+        start = end + 1.0
     (folder / sources.LINES).write_text(json.dumps(rows), "utf-8")
 
-    # 2. Run again, it adds the speakers to the lines it has.
-    store.update_source(meta["id"], status="queued")
+    # 2. Told apart again.
     assert sources.run(folder) == 0
     again = json.loads((folder / sources.LINES).read_text("utf-8"))
-    assert [r["start"] for r in again] == [r["start"] for r in rows]  # not transcribed again
-    assert all("speaker" in r for r in again) and store.source_meta(meta["id"])["speakers"] == 1
+    for key in ("start", "end", "text"):
+        assert [r[key] for r in again] == [r[key] for r in rows]
+    assert [r["speaker"] for r in again] == [0, 0, 0, 0, 1]
+    assert all("overlap" in r for r in again)
+    meta = store.source_meta(meta["id"])
+    assert "again" not in meta and meta["choose"]
+
+
+def test_an_upload_given_a_link_is_still_read_from_the_upload(tmp_path, monkeypatch):
+    """A link added before the job has read the upload used to be downloaded in its place."""
+    store = Store(tmp_path / "data")
+    meta, folder = store.new_source("Mine", link="https://example.com/v")
+    sf.write(folder / "upload.wav", np.zeros(2 * SR, dtype=np.float32), SR)
+    monkeypatch.setattr(sources, "find_lines", lambda y, report: ([], np.zeros((0, identity.SIZE))))
+    assert sources.run(folder) == 0
+    assert store.source_meta(meta["id"])["duration"] == 2.0
+    assert not list(folder.glob("upload.*"))
 
 
 def test_a_change_the_server_makes_while_the_job_runs_is_kept(tmp_path, monkeypatch):
-    """Choosing a speaker while the job is still working survives the job's own
-    writes to meta.json, which used to write its whole copy over it."""
-    # 1. A recording whose audio and lines are found already, so the job only sums them up.
+    """A link added while the job is still working survives the job's own writes to meta.json,
+    which used to write its whole copy over it."""
+    # 1. A recording whose audio and lines are found already, so the job only has to pick.
     store = Store(tmp_path / "data")
     meta, folder = store.new_source("Two voices", file=str(tmp_path / "gone.wav"))
     sf.write(folder / sources.AUDIO, np.zeros(2 * SR, dtype=np.float32), SR)
-    rows = [row("One.", 0.0, 1.0) | {"speaker": 0}, row("Two.", 1.0, 2.0) | {"speaker": 1}]
+    rows = [row("One.", 0.0, 1.0), row("Two.", 1.0, 2.0, speaker=1)]
     (folder / sources.LINES).write_text(json.dumps(rows), "utf-8")
 
-    # 2. The server chooses speaker 1 part-way through the job; picking lines is left out.
-    summary = sources.speaker_summary
+    # 2. The server adds a link part-way through the job.
+    def server_adds_a_link(*args):
+        """Stands in for the page adding a link while the job works out whose voice it is."""
+        store.update_source(meta["id"], link="https://example.com/v")
+        return {"choose": True}
 
-    def server_chooses_a_speaker(found):
-        """Stands in for the page choosing a speaker while the job sums up the lines."""
-        store.update_source(meta["id"], speaker=1)
-        return summary(found)
+    monkeypatch.setattr("echo_voice.autopick.whose", server_adds_a_link)
 
-    monkeypatch.setattr(sources, "speaker_summary", server_chooses_a_speaker)
-    monkeypatch.setattr("echo_voice.autopick.pick", lambda *args, **kwargs: None)
-
-    # 3. The job finishes, and the choice is still there.
+    # 3. The job finishes, and the link is still there.
     assert sources.run(folder) == 0
     after = store.source_meta(meta["id"])
-    assert after["status"] == "ready" and after["speaker"] == 1 and after["speakers"] == 2
+    assert after["status"] == "ready" and after["choose"]
+    assert after["link"] == "https://example.com/v"
+
+
+def test_choosing_a_person_settles_the_voices_other_recordings(tmp_path, monkeypatch):
+    """Recordings of one voice wait for a choice. Once it is made in one of them, whoever in
+    another clearly sounds like the voice's lines is chosen there too. Where nobody does, the
+    page still asks."""
+    # 1. Three recordings of two people each. The voice's lines sound like the first person of
+    #    the first and the second of the second; the third has two strangers.
+    store = Store(tmp_path / "data")
+    voice = store.new_voice("Brad")["id"]
+    brad, sally, tom = np.eye(3, identity.SIZE)
+    monkeypatch.setattr("echo_voice.autopick._sound_of", lambda store, voice_id: brad)
+    folders = []
+    for name, voices in (("A", (brad, sally)), ("B", (sally, brad)), ("C", (sally, tom))):
+        meta, folder = store.new_source(name, status="ready")
+        store.update_source(meta["id"], voice_id=voice, choose=True)
+        sf.write(folder / sources.AUDIO, np.zeros(2 * SR, dtype=np.float32), SR)
+        rows = [row("One.", 0.0, 1.0), row("Two.", 1.0, 2.0, speaker=1)]
+        sources._keep(folder, rows, np.stack(voices))
+        folders.append(folder)
+
+    # 2. The person is chosen in the first, whose job then runs.
+    store.update_source(folders[0].name, speaker=0, choose=False)
+    assert sources.run(folders[0]) == 0
+    first, second, third = (store.source_meta(folder.name) for folder in folders)
+    assert first["speaker"] == 0 and not first["choose"]
+    assert second["speaker"] == 1 and second["matched"] and not second["choose"]
+    assert third["choose"] and third.get("speaker") is None
 
 
 # --- NAMING A VOICE ---
@@ -427,8 +500,9 @@ def test_a_line_that_starts_mid_sentence_is_widened_or_left_out(tmp_path, monkey
             "pitch": 120,
             "voiced": 0.6,
             "confidence": 0.9,
-            "same_voice": 0.9,
             "speaker": 0,
+            "heard": 0.9,
+            "overlap": 0.0,
         }
 
     rows = [
@@ -491,7 +565,7 @@ def test_a_line_that_starts_mid_sentence_is_widened_or_left_out(tmp_path, monkey
     # suggested again.
     assert autopick.add_from_recording(store, recording, rows[2], want=5) is None
     assert store.source_meta(meta["id"])["skipped"] == [5.5]
-    monkeypatch.setattr(autopick.sources, "rank", lambda rows, speaker=0: [(3.0, 2), (2.0, 0)])
+    monkeypatch.setattr(autopick.sources, "rank", lambda rows, who: [(3.0, 2), (2.0, 0)])
     assert [s["text"] for s in autopick.suggestions(store, owner["id"])] == ["So there is that."]
 
     # 6. Picked by hand it is still added, as heard.

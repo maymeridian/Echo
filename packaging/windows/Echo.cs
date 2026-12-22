@@ -334,7 +334,16 @@ namespace EchoApp
 
     // --- THE WINDOW'S SETTINGS ---
 
-    /// <summary>Where the window was and the page's zoom, kept in window.txt between starts.</summary>
+    /// <summary>The appearance chosen on the page (theme.js). Dark is the default.</summary>
+    internal enum Theme
+    {
+        Dark = 0,
+        Light = 1,
+        System = 2,
+    }
+
+    /// <summary>Where the window was, the page's zoom and its appearance, kept in window.txt
+    /// between starts.</summary>
     internal sealed class Placement
     {
         private readonly string file;
@@ -347,6 +356,9 @@ namespace EchoApp
 
         /// <summary>The page's zoom; 1 is 100%.</summary>
         public double Zoom = 1;
+
+        /// <summary>The page's appearance when it was last open.</summary>
+        public Theme Theme = Theme.Dark;
 
         /// <summary>The settings saved in `home`, or the defaults.</summary>
         public Placement(string home)
@@ -364,6 +376,11 @@ namespace EchoApp
                     (int)numbers[0], (int)numbers[1], (int)numbers[2], (int)numbers[3]);
                 Maximised = numbers[4] != 0;
                 Zoom = Math.Max(0.5, Math.Min(3, numbers[5]));
+                // Before 1.3 there were six numbers, and no choice of appearance.
+                if (numbers.Count > 6 && Enum.IsDefined(typeof(Theme), (int)numbers[6]))
+                {
+                    Theme = (Theme)(int)numbers[6];
+                }
             }
             catch (Exception) // the first start, or a file that doesn't read
             {
@@ -378,8 +395,9 @@ namespace EchoApp
             {
                 File.WriteAllText(file, string.Format(
                     CultureInfo.InvariantCulture,
-                    "{0} {1} {2} {3} {4} {5}",
-                    Bounds.X, Bounds.Y, Bounds.Width, Bounds.Height, Maximised ? 1 : 0, Zoom));
+                    "{0} {1} {2} {3} {4} {5} {6}",
+                    Bounds.X, Bounds.Y, Bounds.Width, Bounds.Height, Maximised ? 1 : 0, Zoom,
+                    (int)Theme));
             }
             catch (IOException)
             {
@@ -405,6 +423,11 @@ namespace EchoApp
         private static readonly Color DarkBack = Color.FromArgb(0x14, 0x14, 0x13);
         private static readonly Color LightText = Color.FromArgb(0x6b, 0x68, 0x61);
         private static readonly Color DarkText = Color.FromArgb(0x9a, 0x96, 0x8c);
+        // The title and the window's edge (--text and --line).
+        private static readonly Color LightTitle = Color.FromArgb(0x1c, 0x1b, 0x19);
+        private static readonly Color DarkTitle = Color.FromArgb(0xec, 0xeb, 0xe6);
+        private static readonly Color LightEdge = Color.FromArgb(0xe2, 0xdf, 0xd8);
+        private static readonly Color DarkEdge = Color.FromArgb(0x33, 0x31, 0x2d);
 
         private const string RuntimePage = "https://go.microsoft.com/fwlink/p/?LinkId=2124703";
 
@@ -702,7 +725,7 @@ namespace EchoApp
             }
         }
 
-        /// <summary>What the page asks of Windows: its microphone settings.</summary>
+        /// <summary>What the page says: open Windows' microphone settings, or its appearance.</summary>
         private void Hear(object sender, CoreWebView2WebMessageReceivedEventArgs e)
         {
             if (!IsOwn(e.Source)) return;
@@ -716,6 +739,9 @@ namespace EchoApp
                 return;
             }
             if (text == "microphone-settings") Launch("ms-settings:privacy-microphone");
+            else if (text == "theme-dark") Follow(Theme.Dark);
+            else if (text == "theme-light") Follow(Theme.Light);
+            else if (text == "theme-system") Follow(Theme.System);
         }
 
         /// <summary>The process drawing the page crashed: it is loaded again. If WebView2 itself
@@ -755,19 +781,43 @@ namespace EchoApp
 
         // --- THEME, FOCUS AND CLOSING ---
 
-        /// <summary>Colours the window, its title bar included, for Windows' app theme.</summary>
-        private void ApplyTheme()
+        /// <summary>The page's appearance was chosen, or it loaded with this one.</summary>
+        private void Follow(Theme theme)
+        {
+            placement.Theme = theme;
+            ApplyTheme();
+        }
+
+        /// <summary>Are apps dark in Windows' own settings?</summary>
+        private static bool WindowsIsDark()
         {
             object light = Registry.GetValue(
                 @"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
                 "AppsUseLightTheme",
                 1);
-            bool dark = light is int && (int)light == 0;
+            return light is int && (int)light == 0;
+        }
+
+        /// <summary>Colours the window, its title bar included, as the page is coloured.</summary>
+        private void ApplyTheme()
+        {
+            bool dark = placement.Theme == Theme.Dark
+                || (placement.Theme == Theme.System && WindowsIsDark());
             BackColor = dark ? DarkBack : LightBack;
             message.ForeColor = dark ? DarkText : LightText;
             if (web != null) web.DefaultBackgroundColor = BackColor;
-            int on = dark ? 1 : 0;
-            Native.DwmSetWindowAttribute(Handle, Native.UseImmersiveDarkMode, ref on, sizeof(int));
+            // The title bar's buttons, then its own colours: Windows can be set to paint the
+            // active window's bar and edge in its accent colour. Windows 10 has only the first.
+            Tell(Native.UseImmersiveDarkMode, dark ? 1 : 0);
+            Tell(Native.CaptionColour, ColorTranslator.ToWin32(BackColor));
+            Tell(Native.TextColour, ColorTranslator.ToWin32(dark ? DarkTitle : LightTitle));
+            Tell(Native.BorderColour, ColorTranslator.ToWin32(dark ? DarkEdge : LightEdge));
+        }
+
+        /// <summary>Sets one of the frame's attributes; a Windows without it ignores this.</summary>
+        private void Tell(int attribute, int value)
+        {
+            Native.DwmSetWindowAttribute(Handle, attribute, ref value, sizeof(int));
         }
 
         /// <summary>Windows' settings changed; the theme may have.</summary>
@@ -828,6 +878,9 @@ namespace EchoApp
     {
         internal const int AnyProcess = -1; // ASFW_ANY
         internal const int UseImmersiveDarkMode = 20; // DWMWA_USE_IMMERSIVE_DARK_MODE
+        internal const int BorderColour = 34; // DWMWA_BORDER_COLOR, from Windows 11
+        internal const int CaptionColour = 35; // DWMWA_CAPTION_COLOR, from Windows 11
+        internal const int TextColour = 36; // DWMWA_TEXT_COLOR, from Windows 11
         private const uint KillOnJobClose = 0x2000; // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
         private const int ExtendedLimitInformation = 9; // JobObjectExtendedLimitInformation
 

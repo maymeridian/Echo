@@ -501,6 +501,7 @@ class Store:
         words: list[str] | None = None,
         original=None,
         word_times: list[dict] | None = None,
+        words_v: int | None = None,
         source: str | None = None,
         voice_name: str | None = None,
         line_start: float | None = None,
@@ -509,8 +510,9 @@ class Store:
     ) -> dict:
         """A new line; returns its meta. `voice` is the cleaned clip that gets
         scored; `original` (samples at SR) is the upload as it came, kept for
-        reference. `source`, `voice_name` and `line_start` say which
-        recording's line it came from, if any."""
+        reference. `words_v`: the line.WORDS_VERSION of its words and their
+        times. `source`, `voice_name` and `line_start` say which recording's
+        line it came from, if any."""
         # 1. The line's meta.
         meta = {
             "id": secrets.token_hex(6),
@@ -519,6 +521,7 @@ class Store:
             "duration": round(voice.duration, 2),
             "words": words,
             "word_times": word_times,
+            "words_v": words_v,
             "source": source,
             "voice": voice_name,
             "line_start": line_start,

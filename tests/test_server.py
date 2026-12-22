@@ -14,9 +14,11 @@ import numpy as np
 import pytest
 import soundfile as sf
 from fastapi.testclient import TestClient
-from synth import SR, compilation, voice
+from synth import ARCTIC, SR, TWO_PEOPLE, compilation, voice
 
+from echo_voice import sources
 from echo_voice.server import create_app
+from echo_voice.store import Store
 
 # The six parts of the score.
 PARTS = {"identity", "pitch", "melody", "resonance", "articulation", "rhythm"}
@@ -57,7 +59,8 @@ def time_the_first_word(client, tmp_path, line_id) -> None:
     client.patch(f"/api/targets/{line_id}", json={"line": "ah ee oo eh"})
     meta_path = tmp_path / "targets" / line_id / "meta.json"
     meta = json.loads(meta_path.read_text("utf-8"))
-    meta["word_times"] = [{"text": "ah", "start": 0.0, "end": 0.4, "refined": True}]
+    meta["word_times"] = [{"text": "ah", "start": 0.0, "end": 0.4}]
+    meta["units_v"] = None  # so its units are worked out from these
     meta_path.write_text(json.dumps(meta), "utf-8")
 
 
@@ -142,7 +145,8 @@ def test_bad_audio_and_unknown_ids_are_reported(tmp_path):
 
 
 def test_a_long_recording_is_split_into_lines_by_a_background_job(tmp_path):
-    """A long recording is split into lines in the background, and its voice gets the best."""
+    """A long recording is split into lines in the background. Two people speak in it, so its
+    voice gets the best ones once it is chosen whose it is."""
     # 1. Upload four lines by bdl and one by slt, and wait for the job.
     client = TestClient(create_app(tmp_path))
     meta = client.post(
@@ -153,26 +157,33 @@ def test_a_long_recording_is_split_into_lines_by_a_background_job(tmp_path):
     assert meta["name"] == "voice lines" and meta["status"] == "queued"
     source = wait_ready(client, meta["id"], seconds=120)
 
-    # 2. The lines it found.
-    # Whisper on the CPU sometimes ends a sentence at "Tom" in bdl's a0002, so 5 to 7 lines.
+    # 2. The lines it found: one for each clip.
     n = len(source["lines"])
-    assert 5 <= n <= 7, source["lines"]
-    assert ["other voice" in r["flags"] for r in source["lines"]] == [False] * (n - 1) + [True]
-    assert source["suggested"] and 4 not in source["suggested"]  # never the other voice
-    assert 80 < source["summary"]["pitch"] < 160  # bdl, a man
+    assert n == 5, source["lines"]
+    assert [r["speaker"] for r in source["lines"]] == [0] * (n - 1) + [1]  # bdl, and slt's last
     assert client.get("/api/sources").json()[0]["count"] == n
 
-    # 3. The voice (named after the file) got the recording's best lines by itself:
-    # bdl's four, not slt's, another voice.
+    # 3. The voice is named after the file. Whose it is, is asked before any line is added.
+    assert source["choose"] and not source["suggested"] and not source["chosen"]
     voice = client.get(f"/api/voices/{source['voice_id']}").json()
-    assert voice["name"] == "voice lines" and voice["line_count"] == 4
+    assert voice["name"] == "voice lines" and voice["choose"] and voice["line_count"] == 0
+    assert voice["suggestions"] == [] and voice["summary"] is None
+
+    # 4. Once it is bdl's, it gets the recording's best lines by itself: his four, not slt's.
+    client.patch(f"/api/sources/{meta['id']}", json={"speaker": 0})
+    source = wait_ready(client, meta["id"])
+    assert [r["mine"] for r in source["lines"]] == [True] * (n - 1) + [False]
+    assert source["suggested"] and n - 1 not in source["suggested"]
+    assert 80 < source["summary"]["pitch"] < 160  # bdl, a man
+    voice = client.get(f"/api/voices/{source['voice_id']}").json()
+    assert not voice["choose"] and voice["line_count"] == 4
     assert {line["source"] for line in voice["lines"]} == {meta["id"]}
     assert voice["suggestions"] == []
     assert voice["check_set"] == [line["id"] for line in voice["lines"]]
     autopicked = client.post(f"/api/voices/{voice['id']}/autopick", json={}).json()
     assert autopicked["added"] == []  # nothing clear left
 
-    # 4. slt's line can still be added by hand; a start with no line there can't.
+    # 5. slt's line can still be added by hand; a start with no line there can't.
     slt = source["lines"][-1]
     added = client.post(
         f"/api/voices/{voice['id']}/lines",
@@ -186,7 +197,7 @@ def test_a_long_recording_is_split_into_lines_by_a_background_job(tmp_path):
     )
     assert nowhere.status_code == 404
 
-    # 5. A line's audio is cut from the recording; a stretch past its end is refused.
+    # 6. A line's audio is cut from the recording; a stretch past its end is refused.
     line = source["lines"][0]
     audio = client.get(
         f"/api/sources/{meta['id']}/audio",
@@ -198,7 +209,7 @@ def test_a_long_recording_is_split_into_lines_by_a_background_job(tmp_path):
     too_far = client.get(f"/api/sources/{meta['id']}/audio", params={"start": 0, "end": 500})
     assert too_far.status_code == 422
 
-    # 6. Delete the recording.
+    # 7. Delete the recording.
     assert client.delete(f"/api/sources/{meta['id']}").status_code == 204
     assert client.get("/api/sources").json() == []
 
@@ -254,14 +265,16 @@ def test_takes_get_word_by_word_feedback_and_a_coach(tmp_path):
     guide = client.get(f"/api/targets/{target['id']}/profile").json()
     assert guide["duration"] > 2 and 0 <= guide["onset"] < 0.5
     assert len(guide["contour"]["t"]) == len(guide["contour"]["f0"]) > 50
-    # "of the" is run together, so one unit.
-    assert [w["text"] for w in guide["words"]][:2] == ["Author", "of the"]
+    # Its words in order, with the ones he runs together as one unit.
+    units = [w["text"] for w in guide["words"]]
+    assert " ".join(units) == "Author of the Danger Trail, Philip Steels, etc."
+    assert 4 <= len(units) < 8
 
     # 2. A first take by rms: scored word by word, with one part to work on.
     first = client.post(f"/api/targets/{target['id']}/takes", content=rms).json()
-    assert len(first["words"]) >= 6  # rms says the same sentence
+    assert [w["text"] for w in first["words"]] == units  # rms says the same sentence
     word = first["words"][0]
-    assert word["text"] == "Author" and word["take_start"] < word["take_end"]
+    assert word["take_start"] < word["take_end"]
     assert word["scores"]["articulation"] is not None
     assert first["coach"]["focus"] in ("pitch", "melody", "resonance", "articulation", "rhythm")
     assert first["coach"]["message"] and first["coach"]["progress"] is None
@@ -275,15 +288,14 @@ def test_takes_get_word_by_word_feedback_and_a_coach(tmp_path):
     assert second["coach"]["focus"] == "melody" and second["coach"]["why"] == "chosen"
     assert second["coach"]["progress"]["key"] == "melody"  # what this take worked on
 
-    # 4. Training one word: bdl's "Danger", said by bdl himself, matches; said by rms, it's
-    # darker and lower.
-    k = next(i for i, w in enumerate(guide["words"]) if w["text"].lower().startswith("danger"))
+    # 4. Training one unit: bdl's own "Danger" matches, and rms's is darker and lower.
+    k = next(i for i, text in enumerate(units) if "Danger" in text)
     w = guide["words"][k]
     own, rate = sf.read(ARCTIC / "bdl_arctic_a0001.wav", dtype="float32")
     piece = own[int((w["start"] - 0.05) * rate) : int((w["end"] + 0.05) * rate)]
     drill = f"/api/targets/{target['id']}/drill"
     mine = client.post(drill, params={"word": k}, content=wav(piece)).json()
-    assert mine["text"].lower().startswith("danger")
+    assert mine["text"] == units[k]
     assert mine["scores"]["resonance"] > 90 and mine["scores"]["pitch"] > 90
     assert client.post(drill, params={"word": 99}, content=wav(piece)).status_code == 404
     # rms's own "Danger", cut where the take's word breakdown found it: 6.6 semitones lower
@@ -310,8 +322,6 @@ def test_takes_get_word_by_word_feedback_and_a_coach(tmp_path):
 
 def test_a_line_from_a_recording_remembers_where_it_came_from(tmp_path):
     """A line cut from a recording keeps the recording, its voice and where in it the line is."""
-    from echo_voice.store import Store
-
     store = Store(tmp_path)
     recording, _ = store.new_source("Lighthouse", status="failed")  # no job needed for this
     client = TestClient(create_app(tmp_path))
@@ -404,8 +414,6 @@ def test_a_voice_gathers_lines_and_scores_them_together_in_a_voice_check(tmp_pat
 
 def test_lines_and_recordings_from_before_voices_get_one(tmp_path):
     """Recordings and lines saved before voices existed are each given a voice when migrated."""
-    from echo_voice.store import Store
-
     # 1. A recording from before voices gets one, named after it, when the app starts.
     store = Store(tmp_path)
     recording, _ = store.new_source("Lighthouse", status="ready")
@@ -428,45 +436,100 @@ def test_lines_and_recordings_from_before_voices_get_one(tmp_path):
     assert json.loads(path.read_text("utf-8"))["voice_id"] == lighthouse["id"]
 
 
-def test_a_recording_with_two_speakers_can_be_either_voice(tmp_path):
-    """A recording with two speakers can be either one's voice, or give each a voice."""
-    # 1. Four lines by bdl, then three by slt.
+def test_a_recording_of_two_people_can_be_either_ones_voice(tmp_path):
+    """The voice of a recording with two people in it can be either's, changed from one to the
+    other, counted as both, or each can have a voice."""
+    # 1. Four lines by bdl and three by slt.
     client = TestClient(create_app(tmp_path))
     voice_id = client.post("/api/voices", json={"name": "Two"}).json()["id"]
-    two = ("bdl_arctic_a0001", "bdl_arctic_a0002") * 2 + ("slt_arctic_a0001",) * 3
     meta = client.post(
         "/api/sources",
         params={"filename": "two.wav", "voice": voice_id},
-        content=wav(compilation(clips=two)),
+        content=wav(compilation(clips=TWO_PEOPLE)),
     ).json()
-    source = wait_ready(client, meta["id"])
-    assert [s["lines"] for s in source["speakers"]][1:] == [3] and source["speaker"] == 0
-    # slt, not the voice's speaker.
-    assert all("other voice" in r["flags"] for r in source["lines"][-3:])
+    source_id = meta["id"]
+    assert client.patch(f"/api/sources/{source_id}", json={"speaker": 0}).status_code == 409
+    wait_ready(client, source_id)
 
-    # 2. The voice is bdl, who speaks most.
-    voice = client.get(f"/api/voices/{voice_id}").json()
-    # bdl's, picked by Echo.
-    assert voice["line_count"] == 4 and all(line["auto"] for line in voice["lines"])
-    speakers = voice["recordings"][0]["speakers"]
-    assert len(speakers) == 2 and speakers[1]["sample"]["text"]
+    # 2. The page has to ask whose voice it is, and has lines of each to play.
+    recording = client.get(f"/api/voices/{voice_id}").json()["recordings"][0]
+    assert recording["choose"] and [p["lines"] for p in recording["speakers"]][1:] == [3]
+    for person in recording["speakers"]:
+        assert all(line["text"] and line["end"] > line["start"] for line in person["samples"])
 
-    # 3. Switch the voice to slt: Echo's untouched picks from bdl give way to hers.
-    switched = client.patch(f"/api/sources/{meta['id']}", json={"speaker": 1}).json()
-    assert switched["removed"] == 4 and len(switched["added"]) == 3
-    source = client.get(f"/api/sources/{meta['id']}").json()
-    assert source["speaker"] == 1
-    assert not any("other voice" in r["flags"] for r in source["lines"][-3:])
-    assert client.patch(f"/api/sources/{meta['id']}", json={"speaker": 7}).status_code == 422
+    def lines_of(voice_id):
+        """How many lines the voice has, all of them picked by Echo, and their usual pitch."""
+        lines = client.get(f"/api/voices/{voice_id}").json()["lines"]
+        assert all(line["auto"] for line in lines)
+        return len(lines), np.median([line["median_f0"] for line in lines])
 
-    # 4. And bdl as a voice of his own.
-    split = client.post(
-        f"/api/sources/{meta['id']}/split",
-        json={"speaker": 0, "name": "Brad"},
-    ).json()
-    assert split["voice"]["name"] == "Brad" and len(split["added"]) == 4
-    brad = client.get(f"/api/voices/{split['voice']['id']}").json()
-    assert brad["recordings"][0]["speaker"] == 0 and brad["line_count"] == 4
+    # 3. bdl's: he gets his lines.
+    client.patch(f"/api/sources/{source_id}", json={"speaker": 0})
+    wait_ready(client, source_id)
+    count, his = lines_of(voice_id)
+    assert count == 4
+
+    # 4. slt's after all: Echo's untouched picks from bdl give way to hers.
+    client.patch(f"/api/sources/{source_id}", json={"speaker": 1})
+    assert wait_ready(client, source_id)["chosen"] == [1]
+    count, hers = lines_of(voice_id)
+    assert count == 3 and hers > 1.3 * his
+    assert client.patch(f"/api/sources/{source_id}", json={"speaker": 7}).status_code == 422
+
+    # 5. Both counted as one person: the rest of his lines are suggested too, until not.
+    both = client.patch(f"/api/sources/{source_id}", json={"also": [0]}).json()
+    assert both["chosen"] == [0, 1]
+    assert len(client.get(f"/api/voices/{voice_id}").json()["suggestions"]) >= 4
+    client.patch(f"/api/sources/{source_id}", json={"also": []})
+    assert client.get(f"/api/voices/{voice_id}").json()["suggestions"] == []
+
+    # 6. And bdl as a voice of his own, from the same recording.
+    split = client.post(f"/api/sources/{source_id}/split", json={"speaker": 0, "name": "Brad"})
+    brad = split.json()["voice"]
+    assert brad["name"] == "Brad" and brad["recording_count"] == 1
+    copy = client.get(f"/api/voices/{brad['id']}").json()["recordings"][0]
+    wait_ready(client, copy["id"])
+    assert lines_of(brad["id"]) == (4, pytest.approx(his, rel=0.05))
+    assert client.delete(f"/api/sources/{source_id}").status_code == 204
+    assert client.get(f"/api/sources/{copy['id']}/audio?start=0&end=1").status_code == 200
+
+
+def test_a_recording_from_an_earlier_version_is_told_apart_again_on_request(tmp_path):
+    """The lines of a recording split before 1.3 still show, and its people can be told apart
+    again; one from before people were told apart at all is, when Echo starts."""
+    # 1. A recording as 1.2 left it, with everyone taken for one person, and an older one.
+    store = Store(tmp_path)
+    ids = []
+    for name in ("From 1.2", "Older still"):
+        voice = store.new_voice(name)
+        meta, folder = store.new_source(name, status="ready")
+        store.update_source(meta["id"], voice_id=voice["id"], count=5)
+        sf.write(folder / sources.AUDIO, compilation(gap=1.0), SR)
+        rows, start = [], 0.0
+        for clip in ("bdl_arctic_a0001", "bdl_arctic_a0002") * 2 + ("slt_arctic_a0001",):
+            end = start + sf.info(ARCTIC / f"{clip}.wav").duration
+            row = {"text": f"{clip}.", "start": round(start, 2), "end": round(end, 2)}
+            row |= {"voiced": 0.6, "confidence": 0.9, "same_voice": 0.8, "pitch": 130}
+            rows.append(row | {"flags": []} | ({"speaker": 0} if name == "From 1.2" else {}))
+            start = end + 1.0
+        (folder / sources.LINES).write_text(json.dumps(rows), "utf-8")
+        ids.append(meta["id"])
+
+    # 2. The older one is told apart straight away; the page offers it for the other.
+    client = TestClient(create_app(tmp_path))
+    wait_ready(client, ids[1])
+    listed = {s["id"]: s for s in client.get("/api/sources").json()}
+    assert listed[ids[1]]["choose"] and not listed[ids[0]].get("choose")
+    voices = {v["name"]: v["id"] for v in client.get("/api/voices").json()}
+    page = client.get(f"/api/voices/{voices['From 1.2']}").json()["recordings"][0]
+    assert page["older"] and len(page["speakers"]) == 1
+
+    # 3. Asked to, Echo listens again, and finds the two of them.
+    client.post(f"/api/sources/{ids[0]}/people")
+    source = wait_ready(client, ids[0])
+    assert source["choose"] and [r["speaker"] for r in source["lines"]] == [0, 0, 0, 0, 1]
+    page = client.get(f"/api/voices/{voices['From 1.2']}").json()["recordings"][0]
+    assert not page["older"] and len(page["speakers"]) == 2
 
 
 def test_a_pasted_link_makes_a_voice_named_after_the_video(tmp_path):
@@ -478,8 +541,9 @@ def test_a_pasted_link_makes_a_voice_named_after_the_video(tmp_path):
 
     from echo_voice.scoring import CHECK_LINES
 
-    # 1. A compilation served over HTTP, to paste a link to.
-    sf.write(tmp_path / "Voice lines.wav", compilation(), SR, subtype="PCM_16")
+    # 1. Four lines by bdl served over HTTP, to paste a link to.
+    bdl = compilation(("bdl_arctic_a0001", "bdl_arctic_a0002") * 2)
+    sf.write(tmp_path / "Voice lines.wav", bdl, SR, subtype="PCM_16")
     handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=str(tmp_path))
     handler.log_message = lambda *args: None
     web = socketserver.TCPServer(("127.0.0.1", 0), handler)
@@ -495,28 +559,29 @@ def test_a_pasted_link_makes_a_voice_named_after_the_video(tmp_path):
         voice = client.get(f"/api/voices/{meta['voice_id']}").json()
         assert voice["name"] == "Voice lines" and not voice["name_pending"]
         assert voice["named_from"] == "title"
-        assert (
-            voice["line_count"] == 4
-        )  # its best lines, picked (bdl's four; slt's is another voice)
+        # Only one person speaks in it, so its best lines are picked without asking.
+        assert not voice["choose"] and voice["line_count"] == 4
 
         # 3. A name typed in is the voice's own, and the link stays with the voice.
         renamed = client.patch(f"/api/voices/{voice['id']}", json={"name": "Sally"}).json()
         assert renamed["name"] == "Sally" and renamed["named_from"] == "hand"
         assert voice["recordings"][0]["link"].endswith("/Voice%20lines.wav")
 
-        # 4. A recording uploaded as a file can be given the link it came from.
+        # 4. A recording uploaded as a file can be given the link it came from. bdl and slt
+        #    speak in this one.
         upload = client.post(
             "/api/sources",
             params={"filename": "clip.wav", "voice": voice["id"]},
             content=wav(compilation()),
         ).json()
-        patched = client.patch(f"/api/sources/{upload['id']}", json={"link": url}).json()
-        linked = patched["recording"]
+        linked = client.patch(f"/api/sources/{upload['id']}", json={"link": url}).json()
         assert linked["link"] == url and linked["title"] == "Voice lines"
         not_a_link = client.patch(f"/api/sources/{upload['id']}", json={"link": "not a link"})
         assert not_a_link.status_code == 422
-        wait_ready(client, upload["id"])
-        # The upload's job tops the voice up to the lines a voice check uses.
+        # The voice has lines by bdl, so Echo knows by itself which of the two it is, and tops
+        # it up to the lines a voice check uses.
+        source = wait_ready(client, upload["id"])
+        assert source["matched"] and source["chosen"] == [0] and len(source["speakers"]) == 2
         topped_up = client.get(f"/api/voices/{voice['id']}").json()
         assert topped_up["line_count"] == CHECK_LINES
     finally:
@@ -525,8 +590,6 @@ def test_a_pasted_link_makes_a_voice_named_after_the_video(tmp_path):
 
 def test_a_recording_that_failed_can_be_processed_again(tmp_path):
     """A recording marked failed is processed again on request, if there is anything left of it."""
-    from echo_voice.store import Store
-
     # 1. An upload that kept failing, and one that never finished arriving.
     store = Store(tmp_path)
     kept, folder = store.new_source("Kept", status="queued")
@@ -551,7 +614,6 @@ def test_a_recording_that_failed_can_be_processed_again(tmp_path):
 def test_closing_the_app_stops_its_jobs_and_the_next_start_carries_on(tmp_path):
     """Jobs stopped with the app give back the attempt they used, however often that happens,
     and no job starts while it closes."""
-    from echo_voice import sources
     from echo_voice.server import JOB_ATTEMPTS
 
     # 1. Closed more often than a job may fail, each time while the job runs.
@@ -578,8 +640,6 @@ def test_the_downloader_is_updated_from_the_page(tmp_path, monkeypatch):
     """Updating the downloader runs pip in Echo's own Python, and a failure says why."""
     import subprocess
     import sys
-
-    from echo_voice import sources
 
     ran = []
 
@@ -795,18 +855,63 @@ def test_a_damaged_file_is_left_out_and_files_are_written_whole(tmp_path):
 
 
 def test_a_trainer_attempt_finds_its_word_after_the_words_are_regrouped():
-    """An attempt is matched to the unit starting where its word did, else to the unit that
-    now holds that point, as the page does; its saved index no longer counts, as it can
-    point past the end once words are joined."""
+    """An attempt belongs to the unit with its words, the nearest one if there are several.
+    Its saved number doesn't count, as it can be another unit's once words are joined, and an
+    attempt at words that are now in a longer unit belongs to none."""
     from echo_voice.server import attempted_word
 
     units = [
-        {"text": "The proper course", "start": 0.0, "end": 1.1},
-        {"text": "to pursue", "start": 1.1, "end": 1.8},
+        {"text": "No,", "start": 0.0, "end": 0.4},
+        {"text": "the proper course", "start": 0.4, "end": 1.1},
+        {"text": "no", "start": 1.1, "end": 1.4},
     ]
-    assert attempted_word({"word": 0, "start": 1.11}, units) is units[1]  # starts there
-    assert attempted_word({"word": 5, "start": 0.6}, units) is units[0]  # "course", joined
-    assert attempted_word({"word": 2, "start": 2.5}, units) is None  # the line was cut
+    # Heard again, the line's units start a little later or earlier.
+    assert attempted_word({"word": 4, "text": "The proper course,", "start": 0.46}, units) == 1
+    assert attempted_word({"word": 0, "text": "no.", "start": 1.0}, units) == 2
+    assert attempted_word({"word": 0, "text": "No,", "start": 0.1}, units) == 0
+    assert attempted_word({"word": 1, "text": "course", "start": 0.8}, units) is None
+    assert attempted_word({"word": 1, "text": "the proper course", "start": 2.5}, units) is None
+
+
+def test_a_line_heard_by_an_earlier_version_is_heard_again(tmp_path):
+    """A line whose words came from an earlier recogniser is heard again when it is opened.
+    Words corrected by hand stay, and so do the trainer attempts at units it still has."""
+    # 1. Two lines of real speech, each with an attempt at its first unit.
+    client = TestClient(create_app(tmp_path))
+    clip = (ARCTIC / "bdl_arctic_a0001.wav").read_bytes()
+    lines, units, attempts = [], [], []
+    for name in ("as heard", "corrected"):
+        line = client.post("/api/targets", params={"name": name}, content=clip).json()
+        unit = client.get(f"/api/targets/{line['id']}/profile").json()["words"][0]
+        attempt = client.post(
+            f"/api/targets/{line['id']}/drill",
+            params={"word": 0},
+            content=wav(voice()[: int(0.45 * SR)]),
+        ).json()
+        lines.append(line)
+        units.append(unit)
+        attempts.append(attempt)
+
+    # 2. As an earlier version left them: other words at other times, and no stamp.
+    before = [
+        {"text": "Arthur", "start": 0.0, "end": 0.9, "refined": True},
+        {"text": "of the danger", "start": 0.9, "end": 1.4, "refined": True},
+    ]
+    heard = [w["text"] for w in before]
+    for line, words in zip(lines, (heard, ["Mine."]), strict=True):
+        path = tmp_path / "targets" / line["id"] / "meta.json"
+        old = json.loads(path.read_text("utf-8")) | {"words": words, "word_times": before}
+        del old["words_v"]
+        path.write_text(json.dumps(old | {"units": before, "units_v": 1}), "utf-8")
+
+    # 3. Opened, each has the units it had, and the words of the one that was corrected stay.
+    client = TestClient(create_app(tmp_path))
+    for line, unit, attempt in zip(lines, units, attempts, strict=True):
+        assert client.get(f"/api/targets/{line['id']}/profile").json()["words"][0] == unit
+        kept = client.get(f"/api/targets/{line['id']}/drills").json()
+        assert [(a["id"], a["word"]) for a in kept] == [(attempt["id"], 0)]
+    listed = {t["name"]: t["words"] for t in client.get("/api/targets").json()}
+    assert listed["as heard"] == lines[0]["words"] and listed["corrected"] == ["Mine."]
 
 
 def test_takes_from_an_earlier_scoring_are_scored_again(tmp_path):
@@ -977,8 +1082,6 @@ def test_other_websites_cannot_use_the_server(tmp_path):
 
 def test_a_name_typed_in_is_kept_and_bad_numbers_are_a_clear_error(tmp_path):
     """A name typed in ends the wait for a video's title, and a count that isn't one is a 422."""
-    from echo_voice.store import Store
-
     client = TestClient(create_app(tmp_path))
     voice = client.post("/api/voices", json={"name": "New voice"}).json()
     # As a link's voice is, until its video is known.

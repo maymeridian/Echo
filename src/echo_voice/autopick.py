@@ -9,6 +9,10 @@ Description: Picks a voice's best lines from its recordings and adds them to the
                the trim step: the line's span (with its lead-in and tail) is cut from the
                recording, the voice is separated from any background, and the words are
                transcribed with their timings. Each line takes a few seconds on the CPU.
+             - A recording can have several people in it, and a voice is of one of them. If the
+               voice has lines already, they say which. If not, and more than one of them talks
+               enough to be meant, the page asks (`whose`), and no lines are picked until then.
+               The answer for one recording settles the voice's others too, where it can.
              - A line should start where its sentence does. The recording's transcript can miss a
                sentence's first words when they are soft or quick, and the line then starts after
                them: on a 25-minute video the fifth-best suggestion began three words into its
@@ -20,8 +24,10 @@ Description: Picks a voice's best lines from its recordings and adds them to the
 
 from __future__ import annotations
 
-from . import clean, line, sources
-from .analysis import AnalysisError, analyze
+import numpy as np
+
+from . import clean, identity, line, sources
+from .analysis import AnalysisError, analyze, load
 from .scoring import CHECK_LINES
 from .store import Store, held
 
@@ -31,6 +37,95 @@ WIDEN = 0.8  # s further back to look for the start of a sentence
 ADD_LOCK = "add.lock"
 ADD_WAIT = 30.0  # s to wait for another to add its line, which takes a fraction of a second
 
+# Whose voice a recording is for. Somebody besides the one who talks most may be meant if they
+# do at least ASK_SHARE of the talking, or have as many good lines as a voice check takes.
+ASK_SHARE = 0.1
+# A person is the voice's if they sound at least this much (cosine) like its lines, and more
+# so than anyone else in the recording by at least AHEAD.
+KNOWN_VOICE = 0.46
+AHEAD = 0.15
+KNOWN_LINES = 8  # of its lines that are listened to for that, the longest
+
+
+# --- WHOSE VOICE ---
+
+
+def _lines_of(store: Store, voice_id: str) -> list[dict]:
+    """The voice's lines, oldest first."""
+    return [t for t in store.list_targets() if t.get("voice_id") == voice_id]
+
+
+def _sound_of(store: Store, voice_id: str) -> np.ndarray | None:
+    """What the voice sounds like: the speaker embedding of its longest lines together, each
+    counting for its length. None if it has no lines."""
+    total = np.zeros(identity.SIZE)
+    lines = sorted(_lines_of(store, voice_id), key=lambda t: -(t.get("duration") or 0))
+    for target in lines[:KNOWN_LINES]:
+        try:
+            y = load(store.target_audio(target["id"]))
+        except (AnalysisError, OSError):  # deleted meanwhile, or damaged
+            continue
+        total += len(y) * identity.embed(y)
+    return total / np.linalg.norm(total) if total.any() else None
+
+
+def whose(store: Store, recording: dict, rows: list[dict], voices: np.ndarray) -> dict:
+    """Which of a recording's people its voice is, as fields for its meta: `speaker`, their
+    number, with `matched` if the voice's own lines said so; or `choose`, when the page has to
+    ask. `rows` and `voices`: its lines, and what each of its people sounds like."""
+    found = sources.people(rows)
+    if len(found) < 2:
+        return {"speaker": found[0]["speaker"] if found else 0}
+    # 1. The person the voice's lines are by, if they are in it.
+    known = _sound_of(store, recording["voice_id"])
+    if known is not None and len(voices):
+        alike = sorted(((float(voices[p["speaker"]] @ known), p["speaker"]) for p in found))
+        (next_best, _), (most, speaker) = alike[-2:]
+        if most >= KNOWN_VOICE and most - next_best >= AHEAD:
+            return {"speaker": speaker, "matched": True}
+    # 2. The one who does nearly all the talking.
+    main = max(found, key=lambda p: p["seconds"])
+    others = [p for p in found if p is not main]
+    if any(p["share"] >= ASK_SHARE or p["good"] >= CHECK_LINES for p in others):
+        return {"choose": True}
+    return {"speaker": main["speaker"]}
+
+
+def choose_elsewhere(store: Store, voice_id: str) -> None:
+    """Choose the voice's person in its other recordings that still wait for that, wherever
+    its lines, now that it has some, say who it is."""
+    for recording in store.list_sources():
+        waits = recording["status"] == "ready" and recording.get("choose")
+        if recording.get("voice_id") != voice_id or not waits:
+            continue
+        rows, voices = sources.kept(store.source_dir(recording["id"]))
+        found = whose(store, recording, rows or [], voices)
+        if found.get("matched"):
+            who = {found["speaker"]}
+            good = sum(1 for r in rows if sources.is_clear(r) and sources.is_theirs(r, who))
+            settled = found | {"choose": False, "good": good}
+
+            def settle(meta: dict, settled: dict = settled) -> dict:
+                """The choice, unless the page has made it meanwhile."""
+                return settled if meta.get("choose") else {}
+
+            store.change_source(recording["id"], settle)
+
+
+def drop_others(store: Store, recording: dict, rows: list[dict]) -> None:
+    """Remove the lines Echo picked from a recording that turn out not to be by whom its voice
+    is of, now that this is known. Ones that were practised stay, and so do ones picked by
+    hand."""
+    who = sources.chosen(recording)
+    theirs = {round(r["start"], 2): sources.is_theirs(r, who) for r in rows}
+    for target in _lines_of(store, recording["voice_id"]):
+        if target.get("source") != recording["id"] or not target.get("auto"):
+            continue
+        # Practised: it has takes, or attempts in the trainer.
+        practised = target.get("takes") or store.list_drills(target["id"])
+        if not practised and not theirs.get(round(target["line_start"], 2), True):
+            store.delete_target(target["id"])
+
 
 # --- SUGGESTIONS ---
 
@@ -39,8 +134,8 @@ def _added(store: Store, voice_id: str) -> dict[tuple[str, float], dict]:
     """The lines the voice already has, by (recording, line start)."""
     return {
         (t["source"], round(t["line_start"], 2)): t
-        for t in store.list_targets()
-        if t.get("voice_id") == voice_id and t.get("source") and t.get("line_start") is not None
+        for t in _lines_of(store, voice_id)
+        if t.get("source") and t.get("line_start") is not None
     }
 
 
@@ -56,8 +151,8 @@ def suggestions(store: Store, voice_id: str, n: int = 8) -> list[dict]:
         rows = store.source_lines(recording["id"]) or []
         # Lines found to start mid-sentence, or silent.
         skipped = {round(s, 2) for s in recording.get("skipped") or []}
-        # Only the speaker the voice is of, in a recording with several.
-        for fit, i in sources.rank(rows, recording.get("speaker") or 0):
+        # Only by the person the voice is of, in a recording with several.
+        for fit, i in sources.rank(rows, sources.chosen(recording)):
             row = rows[i]
             start = round(row["start"], 2)
             if (recording["id"], start) in added or start in skipped:
@@ -132,11 +227,6 @@ def _skip(store: Store, recording: dict, row: dict) -> None:
 # --- ADDING LINES ---
 
 
-def _count(store: Store, voice_id: str) -> int:
-    """How many lines the voice has."""
-    return sum(1 for t in store.list_targets() if t.get("voice_id") == voice_id)
-
-
 def add_from_recording(
     store: Store,
     recording: dict,
@@ -160,7 +250,7 @@ def add_from_recording(
     voice_id = recording["voice_id"]
     with held(store.voice_dir(voice_id) / ADD_LOCK, ADD_WAIT):
         # 2. Leave it if another job or a click added it while it was cut.
-        if auto and _count(store, voice_id) >= want:
+        if auto and len(_lines_of(store, voice_id)) >= want:
             return None
         same = _added(store, voice_id).get((recording["id"], round(row["start"], 2)))
         if same is not None:
@@ -172,6 +262,7 @@ def add_from_recording(
             words,
             original,
             word_times=timed,
+            words_v=line.WORDS_VERSION,
             source=recording["id"],
             voice_name=recording["name"],
             line_start=row["start"],
@@ -191,11 +282,11 @@ def pick(
 ) -> list[dict]:
     """Add the best suggested lines until the voice has `want` lines. Returns
     the lines added; `report(done, total)` is told after each try."""
-    need = max(0, want - _count(store, voice_id))
+    need = max(0, want - len(_lines_of(store, voice_id)))
     added = []
     # A line that can't be used is skipped for the next best, within reason: 3 tries a line.
     for _ in range(3 * need):
-        if _count(store, voice_id) >= want:
+        if len(_lines_of(store, voice_id)) >= want:
             break
         best = suggestions(store, voice_id, 1)
         if not best:

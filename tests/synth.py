@@ -19,6 +19,8 @@ SR = 16000  # Hz, the rate Echo analyses at
 # F1, F2 and F3 in Hz of the four synthetic vowels: near /a/, /i/, /u/ and a neutral one.
 VOWELS = [(700, 1200, 2600), (300, 2300, 3000), (350, 800, 2400), (500, 1500, 2500)]
 ARCTIC = Path(__file__).parent / "data" / "arctic"  # the CMU ARCTIC test clips
+# A recording of two people: four lines by bdl (a man) and three by slt (a woman), in turn.
+TWO_PEOPLE = ("bdl_arctic_a0002", "slt_arctic_a0001") * 3 + ("bdl_arctic_a0001",)
 
 
 def voice(

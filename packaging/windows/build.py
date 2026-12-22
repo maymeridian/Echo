@@ -4,7 +4,7 @@ Author: maymeridian
 Description: Builds Echo's Windows app and its installer.
              - The app's folder holds Echo.exe (the window, compiled from Echo.cs with the C#
                compiler that is part of Windows), WebView2's libraries, the embeddable Python
-               with Echo and the libraries it uses, the three models, Deno (the JavaScript
+               with Echo and the libraries it uses, the models, Deno (the JavaScript
                runtime yt-dlp needs for YouTube links) and the Microsoft C++ runtime.
              - Echo.iss makes the installer from that folder with Inno Setup 6.
              - Everything comes from a git ref, so the app of any release can be rebuilt;
@@ -27,6 +27,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import urllib.request
 import zipfile
 from email.parser import Parser
@@ -68,8 +69,8 @@ WEBVIEW2_FILES = (
     "runtimes/win-x64/native/WebView2Loader.dll",
 )
 
-# The speech recogniser: faster-whisper's conversion of Whisper base.en, at one commit of its
-# Hugging Face repository. The folder's name is the one line.py looks for.
+# The model that compares sounds: faster-whisper's conversion of Whisper base.en, at one commit
+# of its Hugging Face repository. The folder's name is the one sounds.py looks for.
 WHISPER_FOLDER = "whisper-base.en"
 WHISPER_COMMIT = "3d3d5dee26484f91867d81cb899cfcf72b96be6c"
 WHISPER_URL = f"https://huggingface.co/Systran/faster-whisper-base.en/resolve/{WHISPER_COMMIT}"
@@ -302,13 +303,15 @@ def compile_python(python: Path) -> None:
 
 
 def copy_models(source: Path, dest: Path) -> None:
-    """Puts the three models into `dest`: the two that Echo's source names, at the addresses
-    and with the SHA-256s it gives, and Whisper."""
-    # 1. The speaker and vocal-separation models, as the source at the ref has them
+    """Puts the models into `dest`: those that Echo's source names, at the addresses and with
+    the SHA-256s it gives, and Whisper."""
+    # 1. What the source at the ref asks for: models of one file, and ones packed in an archive
     code = (
-        "import json; from echo_voice import clean, identity;"
-        "print(json.dumps([[m.MODEL_NAME, m.MODEL_URL, m.MODEL_SHA256S]"
-        " for m in (identity, clean)]))"
+        "import json; from echo_voice import clean, diarize, identity, recognise;"
+        "print(json.dumps(["
+        "[[m.MODEL_NAME, m.MODEL_URL, m.MODEL_SHA256S] for m in (identity, clean)],"
+        "[[m.MODEL_FOLDER, m.MODEL_URL, m.ARCHIVE_SHA256S, m.MODEL_SHA256S]"
+        " for m in (diarize, recognise)]]))"
     )
     listed = subprocess.run(
         [sys.executable, "-c", code],
@@ -317,10 +320,24 @@ def copy_models(source: Path, dest: Path) -> None:
         text=True,
         check=True,
     ).stdout
+    files, archives = json.loads(listed)
     dest.mkdir(parents=True)
-    for name, url, sha256s in json.loads(listed):
+    # 2. The speaker and vocal-separation models
+    for name, url, sha256s in files:
         shutil.copy2(fetch(url, tuple(sha256s), name), dest / name)
-    # 2. Whisper, in a folder of its own
+    # 3. The model that tells people apart and the speech recogniser, each in a folder
+    for folder, url, sha256s, wanted in archives:
+        (dest / folder).mkdir()
+        with tarfile.open(fetch(url, tuple(sha256s), f"{folder}.tar.bz2"), "r:bz2") as packed:
+            for member in packed:
+                name = Path(member.name).name
+                if member.isfile() and name in wanted:
+                    with open(dest / folder / name, "wb") as out:
+                        shutil.copyfileobj(packed.extractfile(member), out)
+        for name, sha256 in wanted.items():
+            if digest(dest / folder / name) != sha256:
+                sys.exit(f"{folder}/{name}: the SHA-256 does not match the pinned value")
+    # 4. Whisper, in a folder of its own
     (dest / WHISPER_FOLDER).mkdir()
     for name, sha256 in WHISPER_SHA256S.items():
         file = fetch(f"{WHISPER_URL}/{name}", sha256, f"{WHISPER_FOLDER}-{name}")
@@ -463,6 +480,12 @@ def write_notices(source: Path, folder: Path, package: Path, version: str, runti
             "  UVR-MDX-NET-Voc_FT.onnx: the vocal separation model of Ultimate Vocal Remover.",
             "    Licence: none stated for the model file.",
             "    Source: https://github.com/Anjok07/ultimatevocalremovergui",
+            "  nemotron-3-diarization: NVIDIA's Nemotron-3-Diarization, converted by the",
+            "    sherpa-onnx project.",
+            "    Licence: OpenMDW-1.1. Source: https://huggingface.co/nvidia/Nemotron-3-Diarization",
+            "  parakeet-tdt-ctc-110m: NVIDIA's Parakeet TDT-CTC 110M, converted by the",
+            "    sherpa-onnx project.",
+            "    Licence: CC BY 4.0. Source: https://huggingface.co/nvidia/parakeet-tdt_ctc-110m",
             "  whisper-base.en: OpenAI's Whisper base.en, converted by Systran.",
             "    Licence: MIT. Source: https://huggingface.co/Systran/faster-whisper-base.en",
             "",

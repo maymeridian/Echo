@@ -41,6 +41,9 @@ separates retakes from strangers.
 - With music as loud as the voice, vocal separation restores a median headline
   score of 100 against the clean original, against 65 without it
   ([Clip cleaning](#clip-cleaning)).
+- In recordings of several people, 96.1% of lines go to the right person
+  when two to four people speak and 86.1% when three to nine do
+  ([Who says each line](#who-says-each-line)).
 
 **Main limitations.** The calibration microphone is simulated. Melody, Rhythm
 and Articulation have not been checked against human judgments of
@@ -71,6 +74,7 @@ version 1.0.0 alongside for comparison.
 | MFCC | Mel-frequency cepstral coefficients: a compact description of the short-term spectrum. |
 | LPC | Linear predictive coding: models each frame's spectrum as an all-pole filter. Burg's method estimates the filter coefficients; the roots of the filter give formant candidates. |
 | Speaker embedding | A fixed-length vector from a speaker-recognition network that summarises who is speaking. |
+| Speaker diarisation | Finding who speaks when in a recording. |
 | Cosine similarity | The dot product of two vectors divided by the product of their lengths: 1 when they point the same way, 0 when they are orthogonal. |
 | AUC | Area under the ROC (receiver operating characteristic) curve: the probability that a randomly chosen pair of one kind (for example, a retake) is ranked closer than a randomly chosen pair of another kind (for example, a stranger). 0.5 is chance and 1 is perfect separation. |
 | Pearson, Spearman | Correlation between two sets of values (Pearson) or between their ranks (Spearman). |
@@ -88,19 +92,22 @@ The checks use public datasets, which are not included in the repository.
 Each goes in the `cache/` folder, and the docstring of each command says where
 to download it. Commands assume Echo's virtual environment is active. Each
 section below gives the command that reproduces its table where one exists.
-No command is given for the known-answers, robustness, word-timing, phrase
+No command is given for the known-answers, robustness, word-edge, phrase
 trainer and vocal-fry checks, or for the calibration check on CMU ARCTIC, a
 corpus of read speech (Kominek and Black, 2004).
 
 | Dataset | Contents | Used for | Reference |
 | --- | --- | --- | --- |
 | RAVDESS | Acted emotional speech by professional actors | Calibration, known answers, word check, clip cleaning, gender read | Livingstone & Russo (2018), [doi:10.1371/journal.pone.0196391](https://doi.org/10.1371/journal.pone.0196391); audio on [Zenodo](https://zenodo.org/records/1188976); CC BY-NC-SA 4.0 |
-| VCC2018 | Voice Conversion Challenge 2018: natural and converted speech, with listener same-speaker judgments | Articulation's lower anchor, agreement with listeners, live resonance, speaker splitting, phrase trainer, gender read | Lorenzo-Trueba et al. (2018), [arXiv:1804.04262](https://arxiv.org/abs/1804.04262); data [doi:10.7488/ds/2337](https://doi.org/10.7488/ds/2337) and [doi:10.7488/ds/2496](https://doi.org/10.7488/ds/2496); CC BY 4.0 |
+| VCC2018 | Voice Conversion Challenge 2018: natural and converted speech, with listener same-speaker judgments | Articulation's lower anchor, agreement with listeners, live resonance, phrase trainer, gender read | Lorenzo-Trueba et al. (2018), [arXiv:1804.04262](https://arxiv.org/abs/1804.04262); data [doi:10.7488/ds/2337](https://doi.org/10.7488/ds/2337) and [doi:10.7488/ds/2496](https://doi.org/10.7488/ds/2496); CC BY 4.0 |
 | VoxSim | Listener ratings of how alike the voices in two VoxCeleb1 clips sound | Training and testing Voice | Ahn et al. (2024), [arXiv:2407.18505](https://arxiv.org/abs/2407.18505); ratings from https://mm.kaist.ac.kr/projects/voxsim/; CC BY 4.0 |
-| VoxCeleb1 | Clips of celebrities in interviews and talk shows, from YouTube | Audio for VoxSim; speaker splitting | Nagrani et al. (2017); Hugging Face mirror `ProgramComputer/voxceleb` |
+| VoxCeleb1 | Clips of celebrities in interviews and talk shows, from YouTube | Audio for VoxSim | Nagrani et al. (2017); Hugging Face mirror `ProgramComputer/voxceleb` |
 | PTDB-TUG | Read sentences with laryngograph reference pitch | Pitch tracking, vocal fry, gender read, cohort mean | Pirker et al. (2011); [download](http://www2.spsc.tugraz.at/databases/PTDB-TUG/); ODbL |
 | Hillenbrand et al. (1995) | Hand-checked F1–F3 of /hVd/ words | Formant tracking, cohort mean | Hillenbrand et al. (1995); [data](https://github.com/santiagobarreda/hillenbrand_et_al_1995) |
-| CMU ARCTIC | Read speech recorded in a studio | Held-out calibration check, clip cleaning | Kominek & Black (2004) |
+| CMU ARCTIC | Read speech recorded in a studio, with word boundaries found by fitting the text to the sound | Held-out calibration check, clip cleaning, word edges | Kominek & Black (2004) |
+| MSDWild | Videos of several people talking, with who speaks when | Who says each line | Liu et al. (2022); [data](https://x-lance.github.io/MSDWILD/) |
+| AMI | Recorded meetings, with their words, word times and speakers | Who says each line, word times | Carletta et al. (2005); [download](https://groups.inf.ed.ac.uk/ami/download/); CC BY 4.0 |
+| Rev16, TED-LIUM, Meanwhile | Podcasts, TED talks and one-minute monologues of a talk show, with transcripts | Words of long recordings | Radford et al. (2023); Hernandez et al. (2018) |
 
 Full references are listed under [References](#references).
 
@@ -111,7 +118,7 @@ Full references are listed under [References](#references).
 Most parts compare the same moment of the line in both recordings, so the take
 is first aligned with the target by DTW. The alignment uses what a speech
 recogniser hears in each recording: the frames of the encoder of Whisper
-base.en (Radford et al. 2023), one every 20 ms (`line.sounds`). This requires
+base.en (Radford et al. 2023), one every 20 ms (`sounds.frames`). This requires
 **both recordings to say the same words**.
 
 *Interpretation:* the encoder is trained to map any voice to the same words,
@@ -608,31 +615,32 @@ python tools/validate.py cleaning --music cache/music
 
 ### Word check
 
-The word check compares the recogniser's transcript of a take with the
-target's words and flags a take that does not say the line. It was tested on
-RAVDESS, where every actor says the same two sentences. The target was clean
-and the take went through the simulated microphone; the target's words also
-came from the recogniser, as they do in the app.
+The word check compares the transcript of a take with the target's words and
+flags a take that does not say the line. The recogniser is
+[Parakeet TDT-CTC 110M](https://huggingface.co/nvidia/parakeet-tdt_ctc-110m)
+(NVIDIA; Xu et al., 2023), which replaced Whisper base.en in version 1.3.0. The
+check was tested on RAVDESS, where every actor says the same two sentences. The
+target was clean and the take went through the simulated microphone; the
+target's words also came from the recogniser, as they do in the app.
 
 **Table 13.** Share of takes flagged by the word check.
 
-| Case | Flagged |
-| --- | --- |
-| Same sentence, other actor or emotion (false alarms) | 7.1% |
-| The other sentence ("Dogs are sitting" for "Kids are talking") | 100% |
-| Take cut to its first 60% | 90% |
-| Take cut to its last 60% | 96% |
+| Case | Flagged, version 1.2.0 | Flagged |
+| --- | --- | --- |
+| Same sentence, other actor or emotion (false alarms) | 7.1% | 3.3% |
+| The other sentence ("Dogs are sitting" for "Kids are talking") | 100% | 100% |
+| Take cut to its first 60% | 90% | 88% |
+| Take cut to its last 60% | 96% | 97% |
 
-Through the microphone the recogniser gets 96.8% of words right. One misheard
-word in a correct take is common ("Docs" for "Dogs"), so a take is flagged only
-when at least 2 words, or 15% of the line, are wrong; flagging on any single
-word gave 20% false alarms. Even 7% is too many to let the word check lower the
-score, so it only gives hints.
+Through the microphone the recogniser gets 98.5% of words right, against 96.8%
+before. One misheard word in a correct take still happens ("The hogs" for
+"Dogs"), so a take is flagged only when at least 2 words, or 15% of the line,
+are wrong. The check only gives hints and never lowers the score.
 
-Whisper runs at temperature 0 only, which always takes the most likely output.
-Its default setting retries an uncertain pass with random sampling, so the same
-audio gave different transcripts from run to run: 4 transcripts in 6 runs of
-one test recording. At temperature 0 all 6 matched.
+The recogniser always takes the likeliest output, so the same audio gives the
+same transcript every time. It writes numbers in words and no hyphens, and a
+line that was corrected by hand is put that way before it is compared: "1995"
+counts as "nineteen ninety five" (`line.spoken`).
 
 ```bash
 python tools/validate.py line --ravdess cache/ravdess
@@ -640,79 +648,148 @@ python tools/validate.py line --ravdess cache/ravdess
 
 ### Splitting long recordings
 
-**Speakers.** Each line of 1.5 s or more gets a speaker embedding, and the
-lines are grouped by average-linkage clustering (repeatedly merging the two
-groups with the highest average similarity) while the average cosine
-similarity between two groups is at least 0.4 (`sources.find_speakers`). A
-group of fewer than 3 lines, or under 5% of them, is not treated as a speaker;
-its lines join the nearest speaker if they are that close to it, and are marked
-unsure if not.
+A recording over a minute long is split into lines to pick from. Three things
+are worked out: what is said, when, and by whom.
 
-**Table 14.** Speaker finding.
+**Words.** The words come from the same recogniser as in the word check. Each
+recording's transcript covers more than was heard, so the words heard are
+compared with the start of it that fits them best. A word that is wrong,
+missing or added counts as wrong; numbers are compared as they are spoken.
 
-| Recordings (`tools/validate.py speakers`) | Speaker count right | Lines to the right speaker |
-| --- | --- | --- |
-| VCC2018 studio speakers, 1–4 per recording (240) | 100% | 100% |
-| VoxCeleb1 interviews from YouTube, 1–3 per recording (90) | 100% | 100% |
-| A 25-minute video of one soft-spoken speaker | 1 found | 174 of 175, 1 unsure |
+**Table 14.** Wrong words in the first five minutes of recordings.
 
-The 25-minute video stayed one speaker at every threshold from 0.3 to 0.5.
-Lower thresholds start merging speakers (at 0.3, 88% of 4-speaker studio mixes
-were right); higher ones leave more lines unsure.
-
-**Limitation.** VoxCeleb clips are about 8 s long, where real lines are often
-2–5 s, and speakers in different studios are easier to tell apart than two
-people on one microphone. The VCC2018 test, all from one studio, covers the
-second case.
-
-**Other voice.** The "other voice" tag marks a line spoken by someone other
-than the recording's main speaker. Test recordings were built from VCC2018:
-for each speaker, 30 of their sentences mixed with 8 by others (3 each by two
-speakers of the same sex, 2 by one of the other sex), all from one studio, 36
-recordings in all (`tools/validate.py other-voice`). At the cosine threshold
-of 0.4:
-
-**Table 15.** Lines tagged "other voice".
-
-| Lines | Tagged "other voice" |
-| --- | --- |
-| The main speaker's (873) | 0.2% |
-| Another speaker's (259) | 96.1% |
-| Another speaker of the same sex (190) | 94.7% |
+| Recordings | Words | Whisper base.en | Parakeet TDT-CTC 110M (used) |
+| --- | --- | --- | --- |
+| Rev16: podcasts (8) | 6,630 | 13.6% | 13.6% |
+| TED-LIUM 3: TED talks (11) | 8,740 | 5.6% | 4.5% |
+| Meanwhile: talk-show monologues (64) | 10,400 | 8.7% | 6.9% |
+| Processor time for each second of sound | | 0.27–0.31 s | 0.07–0.08 s |
 
 ```bash
-python tools/validate.py speakers --vcc cache/vcc2018 --voxceleb cache/voxceleb1
-python tools/validate.py other-voice --vcc cache/vcc2018
+python tools/validate.py words --recordings <folder>
 ```
 
-**A real video.** A 25-minute video of one soft-spoken speaker, with music and
-background ambience, gave 200 lines, most of them 1.4–7.2 s long (10th to 90th
-percentile), and was processed in 55 s. 9 lines were tagged whispered, 5
-unclear, and 1 other voice (a 1.6 s "hmm"). Targets made from a normal line, a
-whispered one and one over background ambience each scored 100 against
-themselves after cleaning; on the whispered one, Pitch, Melody and Resonance
-were not read ("–"). The pitch rule for suggested lines ruled out 19 of the
-185 untagged lines, including two that had been suggested before, at 98–99 Hz
-against a typical 191.
+**Unclear lines.** The recogniser gives a confidence for each word, and a line
+is tagged "unclear" when their average is under 0.8. In 2.5 hours of these
+recordings (1,741 lines), 1.3% of lines were under it, and 77% of those had a
+wrong word, against 37% of all lines. The confidence also counts in the choice
+of suggested lines. Of the first ten lines suggested from each recording, 80%
+had every word right, against 69% with the smaller weight that version 1.2.0
+gave it.
+
+### Who says each line
+
+**Method.** Speaker diarisation (`diarize.py`) comes from
+[Nemotron-3-Diarization](https://huggingface.co/nvidia/Nemotron-3-Diarization)
+(NVIDIA; Medennikov et al., 2026). For every 10 ms it gives how likely each of
+up to eight people is to be speaking, so two people talking at once show as
+two. Echo adds four steps (`speakers.py`):
+
+1. The recording is heard in sessions of 54.4 s, each of which numbers its
+   people afresh. With one session for a whole compilation, some 20 people had
+   to share the model's eight numbers.
+2. Within a session, the turns under one number are compared by speaker
+   embedding, and a number with two voices in it is split.
+3. Each person of a session gets an embedding of the moments when they speak
+   alone, and people of different sessions are joined when their cosine
+   similarity is at least 0.46. In four meetings and seven compilations, 95% of
+   comparisons of one person with themselves were above 0.49, and 99% of
+   comparisons of two people were below 0.43.
+4. Each word goes to a person. The whole sequence of words is decided at once
+   (the Viterbi algorithm), and a change of person costs less at a pause or the
+   end of a sentence than within one. A line ends where the person changes.
+
+Version 1.2.0 split the words into lines first, and then grouped whole lines by
+speaker embedding. A line with two people in it could therefore not be right.
+
+**Table 15.** Who says each line. A line's person is whoever speaks for most of
+it in the labels. "Found" counts people who talk for 15 s or more. A suggested
+line is right if it is by the person it was suggested for, and clean if at
+least 90% of its speech is theirs alone.
+
+| Recordings | | Version 1.2.0 | Now |
+| --- | --- | --- | --- |
+| Videos, 2–4 people (125; 190 min) | Lines to the right person | 72.3% | 96.1% |
+| | Lines to nobody ("unsure who") | 24.6% | 0.5% |
+| | People found | 144 of 162 | 157 of 162 |
+| | Suggested lines right / clean | 96% / 58% | 100% / 84% |
+| Videos, 3–9 people (37; 70 min) | Lines to the right person | 62.3% | 86.1% |
+| | Lines to nobody | 35.6% | 2.4% |
+| | People found | 35 of 51 | 38 of 51 |
+| | Suggested lines right / clean | 89% / 56% | 98% / 83% |
+| Compilations, 16–27 people (10; 118 min) | Lines to the right person | 58.8% | 92.5% |
+| | Lines to nobody | 38.3% | 1.5% |
+| | People found | 52 of 96 | 84 of 96 |
+| | Suggested lines right / clean | 79% / 54% | 99% / 82% |
+| Meetings, 4 people (4) | Lines to the right person | 79.7% | 93.3% |
+| | Lines to nobody | 16.5% | 0.5% |
+| | People found | 13 of 16 | 16 of 16 |
+| | Suggested lines right / clean | 97% / 51% | 99% / 93% |
+
+The videos are the test recordings of MSDWild in which English was detected.
+The compilations were made for this check by joining eight of these videos end
+to end. The meetings are EN2002a, ES2004a, IS1009a and TS3003a of AMI, one from
+each of four groups, heard through a mix of the headset microphones.
+
+```bash
+python tools/validate.py speakers --recordings <folder>
+```
+
+**Talked over.** A line is tagged "talked over" when the likelihood that
+somebody else is speaking, averaged over the line's words, is above 0.1. Of six
+such readings of the diarisation, this one best tells lines that are one
+person's alone from the rest (AUC 0.94 on 3,449 lines). It tags 88% of the
+lines of which a fifth or more is not one person's alone, and 15% of the others.
+
+**A voice Echo knows.** When a voice already has lines, the person in a new
+recording who sounds like them is taken for it, if their cosine similarity is
+at least 0.46 and at least 0.15 above everyone else's. This was tested on AMI,
+with a voice made of five lines from one meeting. In another meeting that the
+person was in, the rule chose them in 27 of 27 cases; in meetings that they
+were not in, it chose nobody in 126 of 126.
+
+**Limitations.** People who say only a few words, or talk mostly at the same
+time as others, are the ones missed. The labels of the videos give no finer
+truth than who speaks, so a line that starts or ends a word late counts as
+right.
 
 ### Word timings
 
-**Word edges.** Whisper's word times are approximate and often end a word
-early, so a word played on its own was cut off. Edges are moved onto the audio
+**When a word is said.** The recogniser writes a word about 0.1 s after it is
+said, which is taken off. Its times were compared with those of 16 AMI
+meetings, two minutes of each.
+
+**Table 16.** How far word times are from the reference, on average.
+
+| Words | Edge | Whisper base.en | Parakeet TDT-CTC 110M (used) |
+| --- | --- | --- | --- |
+| AMI meetings, as heard | Start | 131 ms | 78 ms |
+| | End | 198 ms | 129 ms |
+| CMU ARCTIC sentences, moved onto the sound | Start | 89 ms | 51 ms |
+| | End | 80 ms | 52 ms |
+
+```bash
+python tools/validate.py word-times --ami cache/ami
+```
+
+**Word edges.** The recogniser hears in steps of 80 ms, so a word played on its
+own could be cut off. Edges are moved onto the sound
 (`line.refine_word_times`): an edge between two words moves to the quietest
-point between them, and the end of the last word moves to where the sound
-stops. Across 118 words from 11 lines, words that ended while the sound was
-still loud fell from 16.9% to 0.8%.
+point within 50 ms of where it was heard, and the end of the last word moves to
+where the sound stops. This was checked on 180 sentences (1,596 words) by four
+speakers of CMU ARCTIC. In version 1.2.0, 32% of phrases began or ended with
+more than 0.1 s of a neighbouring word; 8% do now.
 
-**Words said in one breath.** Adjacent words are joined into one unit when the
+**Words said in one breath.** Adjacent words are joined into one phrase when the
 sound between them dips less than 6 dB below the quieter of the two
-(`line.speech_units`). On two real lines, every boundary heard as a break
-dipped 6.5 dB or more, and every run-together one under 5.2. A run over 1.3 s
-is split at its deepest dip, and a unit under 0.15 s joins the neighbour it
-dips least from.
+(`line.speech_units`). A run over 1.3 s is split at its deepest dip, and a
+phrase under 0.15 s joins the neighbour it dips least from. On the ARCTIC
+sentences, 84% of neighbouring words were joined or kept apart as they are with
+the corpus's own word boundaries, against 72% in version 1.2.0.
 
-**Limitation.** The threshold comes from 15 boundaries, so it is a starting
-point, not a validated number.
+**Limitation.** The word boundaries of both corpora were found by fitting the
+text to the sound, not by hand. The 6 dB threshold itself comes from 15
+boundaries on two lines.
 
 ### Phrase trainer
 
@@ -737,7 +814,7 @@ shift (`gender.py`, `tools/train_gender.py`), trained on the speakers' sex in
 two corpora and tested on a third, with no speaker in common. The read is 100
 times the model's probability of "female".
 
-**Table 16.** Gender read on a corpus not used in training.
+**Table 17.** Gender read on a corpus not used in training.
 
 | Trained on | Tested on | Clips correct | Speakers correct |
 | --- | --- | --- | --- |
@@ -814,10 +891,14 @@ Each of these was wrong at some point and is now tested:
 ## Approaches tried and not used
 
 - **A background-noise tag on lines.** It compared the level between a line's
-  words with the level of the words, and tagged 136 of the 200 lines of the
-  25-minute video, where separating a sample showed the background sat 8–12 dB
+  words with the level of the words, and tagged two thirds of the lines of one
+  long video, where separating a sample showed the background sat 8–12 dB
   under the voice. Separation handles that level easily, and the level between
   words also includes breaths, which are not background.
+- **A larger recogniser.** Parakeet TDT 0.6B v2 gets fewer words wrong than the
+  one used (9.8% against 11.4% on the podcasts and 3.1% against 4.0% on the
+  talks, scored with Whisper's text normaliser), but is 640 MB instead of
+  131 MB and takes about three times the processor time.
 - **Larger or different speaker models.** On the VCC2018 judgments, WeSpeaker
   ResNet293 and CAM++ and 3D-Speaker ERes2Net and CAM++ all agree with
   listeners within 0.02 of each other (`tools/validate.py vcc2018 --models`).
@@ -867,12 +948,17 @@ Each of these was wrong at some point and is now tested:
   using Praat. *Linguistics Vanguard*.
 - Boersma, P., & Weenink, D. Praat: doing phonetics by computer.
   https://www.fon.hum.uva.nl/praat/
+- Carletta, J., et al. (2005). The AMI Meeting Corpus: a pre-announcement.
+  MLMI 2005. https://groups.inf.ed.ac.uk/ami/corpus/
 - Chen et al. (2026). [arXiv:2609.33999](https://arxiv.org/abs/2609.33999).
 - de Cheveigné, A., & Kawahara, H. (2002). YIN, a fundamental frequency
   estimator for speech and music. *Journal of the Acoustical Society of
   America*, 111(4).
 - De Looze, C., & Hirst, D. (2008). Detecting changes in key and range for the
   automatic modelling and coding of intonation. Speech Prosody 2008.
+- Hernandez, F., et al. (2018). TED-LIUM 3: twice as much data and corpus
+  repartition for experiments on speaker adaptation. SPECOM 2018.
+  [arXiv:1805.04699](https://arxiv.org/abs/1805.04699).
 - Hillenbrand, J., Getty, L. A., Clark, M. J., & Wheeler, K. (1995). Acoustic
   characteristics of American English vowels. *Journal of the Acoustical
   Society of America*, 97, 3099. Data:
@@ -886,6 +972,8 @@ Each of these was wrong at some point and is now tested:
   ISCA Speech Synthesis Workshop.
 - Le Roux, J., Wisdom, S., Erdogan, H., & Hershey, J. R. (2019). SDR –
   half-baked or well done? ICASSP 2019.
+- Liu, T., et al. (2022). MSDWild: multi-modal speaker diarization dataset in
+  the wild. Interspeech 2022. https://x-lance.github.io/MSDWILD/
 - Livingstone, S. R., & Russo, F. A. (2018). The Ryerson Audio-Visual Database
   of Emotional Speech and Song (RAVDESS). *PLoS ONE*, 13(5), e0196391.
   https://doi.org/10.1371/journal.pone.0196391. Audio:
@@ -894,6 +982,9 @@ Each of these was wrong at some point and is now tested:
   Promoting development of parallel and nonparallel methods. Odyssey 2018.
   [arXiv:1804.04262](https://arxiv.org/abs/1804.04262). Data:
   https://doi.org/10.7488/ds/2337 and https://doi.org/10.7488/ds/2496
+- Medennikov, I., et al. (2026). Nemotron 3 Diarization: advancing the
+  accuracy-efficiency frontier in streaming speaker diarization.
+  [arXiv:2611.12246](https://arxiv.org/abs/2611.12246).
 - Nagrani, A., Chung, J. S., & Zisserman, A. (2017). VoxCeleb: a large-scale
   speaker identification dataset. Interspeech 2017.
 - Pirker, G., Wohlmayr, M., Petrik, S., & Pernkopf, F. (2011). A pitch tracking
@@ -907,3 +998,6 @@ Each of these was wrong at some point and is now tested:
 - Wang, H., et al. (2023). WeSpeaker: A research and production oriented
   speaker embedding learning toolkit. ICASSP 2023.
   https://github.com/wenet-e2e/wespeaker
+- Xu, H., et al. (2023). Efficient sequence transduction by jointly predicting
+  tokens and durations. ICML 2023.
+  [arXiv:2304.06795](https://arxiv.org/abs/2304.06795).
