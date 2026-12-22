@@ -1,4 +1,4 @@
-# Echo
+# <img src="https://maymeridian.dev/projects/echo/logo.svg?v=2" alt="" width="36" height="36" align="top"> Echo
 
 Echo is a Windows app for practising voice impressions. It scores a recording
 of the user saying a line (a *take*) against a recording of the person being
@@ -10,10 +10,11 @@ source, Echo runs as a page in a browser instead.
 
 [Project page](https://maymeridian.dev/projects/echo/) · [User guide](docs/guide.md) · [Method and validation](docs/method.md) · [Changelog](CHANGELOG.md) · MIT licence
 
-<img src="https://maymeridian.dev/projects/echo/img/line-dark.webp?v=4" alt="A take's result in Echo: the target's pitch line with the take's drawn over it, a score of 42 out of 100, and the six parts that make it up" width="560">
+<img src="https://maymeridian.dev/projects/echo/img/window-dark.webp?v=1" alt="Echo's window after a recording of three people was added. It asks whose voice to practise, and lists each person with their share of the talking, their typical pitch and three lines to play" width="800">
 
-*Figure 1. A scored take: the target's pitch contour with the take's drawn
-over it, the headline score (42) and the six part scores.*
+*Figure 1. Echo after a recording of three people was added. Each person is
+listed with their share of the talking, their typical pitch and three lines to
+play.*
 
 ## What it does
 
@@ -34,6 +35,16 @@ over it, the headline score (42) and the six part scores.*
   moving pitch while holding resonance.
 - **Voice checks:** one take on each of several lines, without retries,
   averaged into one score.
+
+<img src="https://maymeridian.dev/projects/echo/img/line-dark.webp?v=4" alt="A take's result in Echo: the target's pitch line with the take's drawn over it, a score of 42 out of 100, and the six parts that make it up" width="560">
+
+*Figure 2. A scored take: the target's pitch contour with the take's drawn
+over it, the headline score (42) and the six part scores.*
+
+<img src="https://maymeridian.dev/projects/echo/img/coach-dark.webp?v=4" alt="Echo's coaching after the take: resonance rose from 14 to 83, and the next exercise is for rhythm, because the take was 17% shorter than the target" width="560">
+
+*Figure 3. The coaching after the same take: resonance rose from 14 to 83, and
+the next exercise is for rhythm.*
 
 ## Install and run
 
@@ -105,12 +116,24 @@ result of one take as JSON.
    practice lines; for a 15-minute talk that took 51 s on a desktop computer,
    besides the download. If several people speak in the video, choose whose
    voice to practise.
-2. Select the microphone in the sidebar.
+2. Select the microphone in the sidebar. **Appearance**, below it, changes the
+   window from dark, the default, to light or to the system's setting.
 3. Open a line, listen to it, and use **Warm up** to find its pitch.
 4. Press **Record a take** or the space bar. Recording stops about one second
    after the last word, and the take is scored.
-5. Use **Train ›** on any part to practise it phrase by phrase. Run a
-   **voice check** once several lines are consistent.
+5. Use **Train ›** on any part to practise it phrase by phrase (Figure 4). Run
+   a **voice check** once several lines are consistent (Figure 5).
+
+<img src="https://maymeridian.dev/projects/echo/img/train-live-dark.webp?v=4" alt="Echo's trainer on the phrase offer: a map of pitch against resonance with the target's box at the centre, a numbered dot for each attempt, and a ring for the live reading" width="560">
+
+*Figure 4. Training the phrase "offer". Numbered dots are scored attempts, the
+ring is the live reading from the microphone, and an attempt inside the dashed
+box scores 90 or more.*
+
+<img src="https://maymeridian.dev/projects/echo/img/check-dark.webp?v=4" alt="A voice check in Echo: a score of 35 out of 100 over five lines, the score of each line and of each part, and what to work on" width="560">
+
+*Figure 5. A voice check: the average over five lines (35), each line's score,
+each part's average, and the habits that recur in every line.*
 
 The [user guide](docs/guide.md) describes every screen.
 
